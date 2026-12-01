@@ -1,0 +1,6 @@
+[Unit]
+Description=Show the due reminders from daybook
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/daybook-remind notify

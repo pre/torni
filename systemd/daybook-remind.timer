@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the reminders in daybook each 15 minutes
+
+[Timer]
+OnCalendar=*-*-* 08..20:00/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target
