@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # Loads the extension in an isolated headless GNOME Shell with a fake
 # daybook-remind, and checks that the extension is ACTIVE and shows "1!"
-# (one due item, one error). The shell has its own session bus, XDG
-# directories and a keyfile GSettings backend below ~/tmp. It never uses the
-# session, the settings or the extensions of the user.
+# (one due item, one error). Then it checks ext-replace.sh: a new button.js
+# runs with no logout, and a new extension.js asks for a logout. The shell has
+# its own session bus, XDG directories and a keyfile GSettings backend below
+# ~/tmp. It never uses the session, the settings or the extensions of the user.
 #
 #   shell-check.sh EXTENSION_DIR
 set -euo pipefail
 
 src=$(readlink -f "$1")
+gnome=$(readlink -f "$(dirname "$0")/..")
 uuid=daybook@repo.pet
 mkdir -p "$HOME/tmp"
 sandbox=$(mktemp -d "$HOME/tmp/daybook-shell-check.XXXXXX")
@@ -37,9 +39,12 @@ finish() {
 }
 trap finish EXIT
 
+extensions=$sandbox/data/gnome-shell/extensions
 mkdir -p "$sandbox"/{home/.local/bin,data/gnome-shell/extensions,config/glib-2.0/settings,cache,state,run,tmp}
 chmod 700 "$sandbox/run"
-cp -r "$src" "$sandbox/data/gnome-shell/extensions/$uuid"
+"$gnome/ext-install.sh" "$src" "$extensions"
+# ext-replace.sh compares whole seconds: install before the login, as a person does.
+sleep 1
 /usr/bin/cat > "$sandbox/home/.local/bin/daybook-remind" << EOF
 #!/bin/sh
 echo "\$*" >> "$sandbox/calls"
@@ -85,16 +90,42 @@ done
 echo "extension state: ${state:-no answer}"
 [[ $state == *'"ACTIVE"'* ]] || exit 1
 
-label=''
-for _ in $(seq 20); do
-  label=$(eval_js "Main.panel.statusArea['$uuid']._label.text")
-  [[ $label == *'"1!"'* ]] && break
-  sleep 0.5
-done
+wait_for_eval() {
+  local result=''
+  for _ in $(seq 20); do
+    result=$(eval_js "$1")
+    [[ $result == *"$2"* ]] && break
+    sleep 0.5
+  done
+  echo "$result"
+}
+
+label=$(wait_for_eval "Main.panel.statusArea['$uuid']._label.text" '"1!"')
 echo "label: $label"
+[[ $label == *'"1!"'* ]] || exit 1
+
+replace() {
+  "$gnome/ext-install.sh" "$sandbox/new" "$extensions"
+  DBUS_SESSION_BUS_ADDRESS=$bus "$gnome/ext-replace.sh" "$extensions"
+}
+
+cp -r "$src" "$sandbox/new"
+echo "DaybookButton.prototype._version = 'new';" >> "$sandbox/new/button.js"
+result=$(replace)
+echo "new button.js: $result"
+[[ $result == "The extension is replaced." ]] || exit 1
+version=$(wait_for_eval "Main.panel.statusArea['$uuid']?._version ?? 'old'" '"new"')
+label=$(wait_for_eval "Main.panel.statusArea['$uuid']._label.text" '"1!"')
+echo "version: $version, label: $label"
+[[ $version == *'"new"'* && $label == *'"1!"'* ]] || exit 1
+
+echo "// new" >> "$sandbox/new/extension.js"
+result=$(replace)
+echo "new extension.js: $result"
+[[ $result == *"Log out and log in"* ]] || exit 1
+
 echo "calls: $(/usr/bin/cat "$sandbox/calls" 2> /dev/null | sort | uniq -c | xargs)"
 if grep -i 'daybook' "$sandbox/shell.log" | grep -iE 'error|warn'; then
   exit 1
 fi
-[[ $label == *'"1!"'* ]]
 echo "OK"

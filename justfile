@@ -1,5 +1,5 @@
 app_dir := data_directory() / "daybook"
-ext_dir := data_directory() / "gnome-shell/extensions/daybook@repo.pet"
+ext_dir := data_directory() / "gnome-shell/extensions"
 
 # List the recipes.
 default:
@@ -9,8 +9,8 @@ default:
 test:
     TMPDIR="$HOME/tmp" /usr/bin/python3 -m unittest
 
-# Install the script to ~/.local/bin, the systemd user units and the daybook window. The timer stays off.
-install:
+# Install the script to ~/.local/bin, the systemd units, the daybook window and the top bar extension. Then start the timer.
+install: && enable-timer
     install -D -m 0755 daybook_remind.py "$HOME/.local/bin/daybook-remind"
     install -D -m 0644 systemd/daybook-remind.service "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/daybook-remind.service"
     install -D -m 0644 systemd/daybook-remind.timer "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/daybook-remind.timer"
@@ -21,6 +21,11 @@ install:
     touch "{{data_directory()}}/icons/hicolor"
     install -d "{{data_directory()}}/applications"
     sed 's|@APP_DIR@|{{app_dir}}|' gnome/pet.repo.daybook.desktop > "{{data_directory()}}/applications/pet.repo.daybook.desktop"
+    gnome/ext-install.sh gnome/extension "{{ext_dir}}"
+
+# Install as `install` does, then replace the running top bar button with no logout. An open window keeps its old code until it closes.
+install-replace: install
+    gnome/ext-replace.sh "{{ext_dir}}"
 
 # Start the timer that shows the notifications.
 enable-timer:
@@ -34,8 +39,3 @@ app:
 ext-check:
     gnome/test/shell-check.sh gnome/extension
 
-# Install the extension. It does not enable it: a new extension loads only after a new login.
-ext-install:
-    rm -rf "{{ext_dir}}"
-    cp -r gnome/extension "{{ext_dir}}"
-    @echo "Log out and log in, then run: gnome-extensions enable daybook@repo.pet"
