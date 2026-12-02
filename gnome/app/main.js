@@ -156,6 +156,7 @@ app.connect('activate', () => {
         });
     }
     window.present();
+    load();
 });
 
 System.exit(await app.runAsync([System.programInvocationName, ...ARGV]));
