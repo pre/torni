@@ -19,12 +19,15 @@ const REFRESH_SECONDS = 60;
 
 const DaybookButton = GObject.registerClass(
 class DaybookButton extends PanelMenu.Button {
-    _init() {
+    _init(path) {
         super._init(0.0, 'daybook', true);
         this.accessible_name = 'daybook reminders';
         this._label = new St.Label({y_align: Clutter.ActorAlign.CENTER, style: 'padding-left: 4px;', visible: false});
         const box = new St.BoxLayout();
-        box.add_child(new St.Icon({icon_name: 'alarm-symbolic', style_class: 'system-status-icon'}));
+        box.add_child(new St.Icon({
+            gicon: Gio.icon_new_for_string(`${path}/icons/daybook-symbolic.svg`),
+            style_class: 'system-status-icon',
+        }));
         box.add_child(this._label);
         this.add_child(box);
         this._cancellable = new Gio.Cancellable();
@@ -79,7 +82,7 @@ class DaybookButton extends PanelMenu.Button {
 
 export default class DaybookExtension extends Extension {
     enable() {
-        this._button = new DaybookButton();
+        this._button = new DaybookButton(this.path);
         Main.panel.addToStatusArea(this.uuid, this._button);
     }
 

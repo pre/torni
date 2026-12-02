@@ -16,6 +16,9 @@ install:
     install -D -m 0644 systemd/daybook-remind.timer "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/daybook-remind.timer"
     systemctl --user daemon-reload
     install -D -m 0644 gnome/app/main.js "{{app_dir}}/main.js"
+    install -D -m 0644 gnome/pet.repo.daybook.svg "{{data_directory()}}/icons/hicolor/scalable/apps/pet.repo.daybook.svg"
+    # A new time of the theme directory makes GNOME read the icons again.
+    touch "{{data_directory()}}/icons/hicolor"
     install -d "{{data_directory()}}/applications"
     sed 's|@APP_DIR@|{{app_dir}}|' gnome/pet.repo.daybook.desktop > "{{data_directory()}}/applications/pet.repo.daybook.desktop"
 
@@ -34,6 +37,5 @@ ext-check:
 # Install the extension. It does not enable it: a new extension loads only after a new login.
 ext-install:
     rm -rf "{{ext_dir}}"
-    install -d "{{ext_dir}}"
-    install -m 0644 gnome/extension/extension.js gnome/extension/metadata.json "{{ext_dir}}"
+    cp -r gnome/extension "{{ext_dir}}"
     @echo "Log out and log in, then run: gnome-extensions enable daybook@repo.pet"
