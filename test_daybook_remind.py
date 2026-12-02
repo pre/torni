@@ -1,8 +1,10 @@
 import json
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -70,7 +72,7 @@ class LineTest(Fixture):
         ))
         s = self.scan()
         self.assertEqual(s.items, [])
-        self.assertEqual([e.split(" ")[0] for e in s.errors], [f"{path}:{n}" for n in (2, 3, 4, 5)])
+        self.assertEqual([str(e).split(" ")[0] for e in s.errors], [f"{path}:{n}" for n in (2, 3, 4, 5)])
 
 
 class FileTest(Fixture):
@@ -80,7 +82,7 @@ class FileTest(Fixture):
         s = self.scan()
         self.assertEqual(s.items, [])
         self.assertEqual(len(s.errors), 1)
-        self.assertTrue(s.errors[0].startswith(f"{path} "))
+        self.assertTrue(str(s.errors[0]).startswith(f"{path} "))
 
     def test_file_that_goes_away_is_skipped(self):
         (self.daybook / "gone.md").symlink_to(self.root / "missing.md")
@@ -95,7 +97,7 @@ class FileTest(Fixture):
         self.memo("notes.md", "No line\n")
         s = self.scan()
         self.assertEqual(len(s.warnings), 1)
-        self.assertTrue(s.warnings[0].startswith(f"{future} "))
+        self.assertTrue(str(s.warnings[0]).startswith(f"{future} "))
 
 
 class ZibaTest(Fixture):
@@ -113,7 +115,7 @@ class ZibaTest(Fixture):
         s = self.scan()
         self.assertEqual(s.items, [dr.Item(datetime(2026, 11, 26, 9, 0), "Ping someone", open_card)])
         self.assertEqual(len(s.errors), 1)
-        self.assertTrue(s.errors[0].startswith(f"{wrong} "))
+        self.assertTrue(str(s.errors[0]).startswith(f"{wrong} "))
 
     def test_missing_directory_is_not_an_error(self):
         self.actions.rmdir()
@@ -160,6 +162,13 @@ class NotifyTest(Fixture):
             return []
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
+    def shown(self):
+        db = self.state / "daybook.db"
+        if not db.exists():
+            return []
+        with closing(sqlite3.connect(db)) as con:
+            return con.execute("SELECT time, shown FROM shown").fetchall()
+
     def notify(self, now=NOW, session=True):
         return dr.notify(self.scan(now.date()), now, self.state, str(self.fake), lambda: session)
 
@@ -182,14 +191,13 @@ class NotifyTest(Fixture):
         self.notify(NOW.replace(hour=13))
         self.notify(NOW.replace(hour=14))
         self.assertEqual(len(self.calls()), 2)
-        entries = json.loads((self.state / "shown.json").read_text())
-        self.assertEqual([e["time"] for e in entries], ["14:00"])
+        self.assertEqual(self.shown(), [("14:00", "2026-12-03")])
 
     def test_failed_notify_send_writes_no_state_and_next_run_tries_again(self):
         self.memo("memo.md", "Remind: 2026-12-03 Retry\n")
         self.fake_exit(1)
         self.assertEqual(self.notify(), 1)
-        self.assertFalse((self.state / "shown.json").exists())
+        self.assertEqual(self.shown(), [])
         self.fake_exit(0)
         self.assertEqual(self.notify(), 0)
         self.assertEqual(len(self.calls()), 2)
@@ -199,7 +207,7 @@ class NotifyTest(Fixture):
         self.fake_exit(0, sleep=5)
         with mock.patch.object(dr, "NOTIFY_TIMEOUT", 0.2):
             self.assertEqual(self.notify(), 1)
-        self.assertFalse((self.state / "shown.json").exists())
+        self.assertEqual(self.shown(), [])
 
     def test_no_graphical_session_shows_nothing_and_writes_no_state(self):
         self.memo("memo.md", "Remind: 2026-12-03 Hidden\n")
@@ -209,11 +217,11 @@ class NotifyTest(Fixture):
 
     def test_damaged_state_starts_empty(self):
         self.memo("memo.md", "Remind: 2026-12-03 Again\n")
-        for damage in ("{not json", '{"a": 1}', "[1]"):
-            self.state.mkdir(exist_ok=True)
-            (self.state / "shown.json").write_text(damage)
-            self.assertEqual(self.notify(), 0)
-        self.assertEqual(len(self.calls()), 3)
+        self.state.mkdir()
+        (self.state / "daybook.db").write_bytes(b"not a database " * 100)
+        self.assertEqual(self.notify(), 0)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.shown(), [("09:00", "2026-12-03")])
 
     def test_seven_items_show_five_and_the_number_of_the_others(self):
         self.memo("memo.md", "".join(f"Remind: 2026-12-03 Item {n}\n" for n in range(7)))
@@ -228,10 +236,55 @@ class NotifyTest(Fixture):
         self.notify()
         escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         self.assertEqual(self.calls(), [[
-            "-u", "critical", "-a", "daybook", "--", "Daybook: 1 reminder",
+            "-u", "critical", "-a", "daybook", "-h", "string:desktop-entry:pet.repo.daybook", "--", "Daybook: 1 reminder",
             f"2026-12-03 09:00 {escaped}\n{path}",
         ]])
         self.assertFalse((self.root / "pwned").exists())
+
+
+class JsonTest(Fixture):
+    def test_list_json_has_what_the_ui_needs(self):
+        memo = self.memo("memo.md", "# T\n- Remind: 2026-12-02 Old\nRemind: 2026-12-03 10:00 Later\nRemind: 2026-02-30 Wrong\n")
+        card = self.actions / "card.md"
+        card.write_text("---\ntitle: Card\nstate: next\ndue: 2026-12-03\n---\n")
+        data = json.loads(json.dumps(dr.to_json(self.scan(), NOW)))
+        self.assertEqual(data["items"], [
+            {"group": "Overdue", "date": "2026-12-02", "time": "09:00", "text": "Old",
+             "path": str(memo), "line": 2, "raw": "- Remind: 2026-12-02 Old"},
+            {"group": "Due", "date": "2026-12-03", "time": "09:00", "text": "Card",
+             "path": str(card), "line": None, "raw": None},
+            {"group": "Next", "date": "2026-12-03", "time": "10:00", "text": "Later",
+             "path": str(memo), "line": 3, "raw": "Remind: 2026-12-03 10:00 Later"},
+        ])
+        self.assertEqual([(e["path"], e["line"]) for e in data["errors"]], [(str(memo), 4)])
+        self.assertEqual(data["warnings"], [])
+
+
+class EditTest(Fixture):
+    def test_done_closes_the_line_and_keeps_the_rest_of_the_file(self):
+        path = self.memo("memo.md", "# T\r\n- Remind: 2026-12-03 Close me\r\nEnd\r\n")
+        dr.done(path, 2, "- Remind: 2026-12-03 Close me")
+        self.assertEqual(path.read_bytes(), b"# T\r\n- Reminded: 2026-12-03 Close me\r\nEnd\r\n")
+
+    def test_postpone_changes_the_date_and_keeps_the_time_and_the_text(self):
+        path = self.memo("memo.md", "Remind: 2026-12-03 14:30 Later\n")
+        dr.postpone(path, 1, "Remind: 2026-12-03 14:30 Later", "2026-12-07")
+        self.assertEqual(path.read_text(), "Remind: 2026-12-07 14:30 Later\n")
+
+    def test_line_that_changed_is_not_edited(self):
+        text = "# Title\nRemind: 2026-12-03 Edited by hand\n"
+        path = self.memo("memo.md", text)
+        line = "Remind: 2026-12-03 Edited by hand"
+        edits = [
+            lambda: dr.done(path, 2, "Remind: 2026-12-03 Old text"),
+            lambda: dr.postpone(path, 9, line, "2026-12-07"),
+            lambda: dr.postpone(path, 2, line, "2026-13-01"),
+            lambda: dr.done(path, 1, "# Title"),
+        ]
+        for edit in edits:
+            with self.assertRaises(ValueError):
+                edit()
+        self.assertEqual(path.read_text(), text)
 
 
 if __name__ == "__main__":

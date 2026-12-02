@@ -3,17 +3,21 @@
 
 A line `Remind: YYYY-MM-DD [HH:MM] <text>` at the start of a line in a daybook memo is an
 item. Change `Remind:` to `Reminded:` to close it. Change the date to postpone it.
+`list --json` is the interface for the user interfaces: they show its items and change
+a memo only with `done` and `postpone`.
 """
 
 import argparse
-import fcntl
 import html
 import json
 import os
 import re
+import shutil
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from pathlib import Path
@@ -22,6 +26,7 @@ HOME = Path.home()
 DAYBOOK = HOME / "daybook"
 ACTIONS = HOME / "knowledge-base/wiki/actions"
 STATE = HOME / ".local/state/daybook-remind"
+APP_ID = "pet.repo.daybook"
 NOTIFY_SEND = "/usr/bin/notify-send"
 NOTIFY_TIMEOUT = 10
 MAX_SHOWN = 5
@@ -40,16 +45,29 @@ class Item:
     when: datetime
     text: str
     path: Path
+    # The line in the memo, so that `done` and `postpone` can change it. None for a Ziba card.
+    line: int | None = field(default=None, compare=False)
+    raw: str | None = field(default=None, compare=False)
 
     def key(self) -> tuple[str, str, str, str]:
         return str(self.path), f"{self.when:%Y-%m-%d}", f"{self.when:%H:%M}", self.text
 
 
+@dataclass(frozen=True)
+class Problem:
+    path: Path
+    line: int | None
+    message: str
+
+    def __str__(self) -> str:
+        return f"{self.path}:{self.line} {self.message}" if self.line else f"{self.path} {self.message}"
+
+
 @dataclass
 class Scan:
     items: list[Item] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
+    errors: list[Problem] = field(default_factory=list)
+    warnings: list[Problem] = field(default_factory=list)
 
 
 def parse_date(text: str) -> date:
@@ -73,7 +91,7 @@ def read(path: Path, scan: Scan) -> str | None:
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError) as e:
-        scan.errors.append(f"{path} cannot read: {e}")
+        scan.errors.append(Problem(path, None, f"cannot read: {e}"))
         return None
 
 
@@ -94,13 +112,13 @@ def scan_memo(path: Path, text: str, today: date, scan: Scan) -> None:
         elif m := REMIND.match(line):
             has_line = True
             try:
-                scan.items.append(Item(*parse_remind(m[1]), path))
+                scan.items.append(Item(*parse_remind(m[1]), path, number, line))
             except ValueError as e:
-                scan.errors.append(f"{path}:{number} {e}: {line}")
+                scan.errors.append(Problem(path, number, f"{e}: {line}"))
     if not has_line and ISO_DATE.match(path.name):
         try:
             if date.fromisoformat(path.name[:10]) > today:
-                scan.warnings.append(f"{path} has a future date in its name and no Remind: line")
+                scan.warnings.append(Problem(path, None, "has a future date in its name and no Remind: line"))
         except ValueError:
             pass
 
@@ -129,7 +147,7 @@ def scan_card(path: Path, text: str, scan: Scan) -> None:
     try:
         day = parse_date(card["due"])
     except ValueError as e:
-        scan.errors.append(f"{path} wrong due: {e}")
+        scan.errors.append(Problem(path, None, f"wrong due: {e}"))
         return
     scan.items.append(Item(datetime.combine(day, DEFAULT_TIME), card.get("title") or path.stem, path))
 
@@ -171,18 +189,59 @@ def list_items(result: Scan, now: datetime) -> None:
             print(title, *(f"  {line}" for line in lines), sep="\n")
 
 
-def load_state(path: Path) -> dict[tuple, str]:
-    try:
-        return {(e["path"], e["date"], e["time"], e["text"]): e["shown"] for e in json.loads(path.read_text("utf-8"))}
-    except (OSError, ValueError, KeyError, TypeError):
-        return {}
+def to_json(result: Scan, now: datetime) -> dict:
+    items = [
+        {"group": group, "date": f"{i.when:%Y-%m-%d}", "time": f"{i.when:%H:%M}", "text": i.text,
+         "path": str(i.path), "line": i.line, "raw": i.raw}
+        for group, members in groups(result.items, now).items() for i in members
+    ]
+    problems = lambda ps: [{"path": str(p.path), "line": p.line, "message": p.message} for p in ps]
+    return {"items": items, "errors": problems(result.errors), "warnings": problems(result.warnings)}
 
 
-def write_state(path: Path, shown: dict[tuple, str]) -> None:
-    entries = [dict(zip(("path", "date", "time", "text"), key), shown=day) for key, day in sorted(shown.items())]
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(entries, indent=1, ensure_ascii=False) + "\n", "utf-8")
+def edit_line(path: Path, number: int, raw: str, change: Callable[[str], str]) -> None:
+    """Replace the `Remind:` line `raw` at line `number`. Raise ValueError if the line changed."""
+    with open(path, encoding="utf-8", newline="") as f:
+        lines = f.read().split("\n")
+    old = lines[number - 1].rstrip("\r") if 0 < number <= len(lines) else None
+    if old != raw or not REMIND.match(old):
+        raise ValueError(f"{path}:{number} is not the line {raw!r} now. Read the list again.")
+    lines[number - 1] = change(old) + lines[number - 1][len(old):]
+    tmp = path.with_name(f".{path.name}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.write("\n".join(lines))
+    shutil.copymode(path, tmp)
     os.replace(tmp, path)
+
+
+def done(path: Path, number: int, raw: str) -> None:
+    edit_line(path, number, raw, lambda line: line.replace("Remind:", "Reminded:", 1))
+
+
+def postpone(path: Path, number: int, raw: str, day: str) -> None:
+    def change(line: str) -> str:
+        m = REMIND.match(line)
+        when, text = parse_remind(m[1])
+        return f"{line[:m.start(1)]} {parse_date(day)} {when:%H:%M} {text}"
+
+    edit_line(path, number, raw, change)
+
+
+def open_state(state: Path) -> sqlite3.Connection:
+    """Open the notification state. A damaged database moves to daybook.db.broken."""
+    state.mkdir(parents=True, exist_ok=True)
+    path = state / "daybook.db"
+    for attempt in range(2):
+        db = sqlite3.connect(path, timeout=30, isolation_level=None)
+        try:
+            db.execute("CREATE TABLE IF NOT EXISTS shown (path TEXT, date TEXT, time TEXT, text TEXT,"
+                       " shown TEXT NOT NULL, PRIMARY KEY (path, date, time, text))")
+            return db
+        except sqlite3.DatabaseError:
+            db.close()
+            if attempt:
+                raise
+            path.replace(path.with_name("daybook.db.broken"))
 
 
 def send(notify_send: str, items: list[Item]) -> bool:
@@ -192,8 +251,9 @@ def send(notify_send: str, items: list[Item]) -> bool:
     summary = f"Daybook: {len(items)} reminder" + ("s" if len(items) > 1 else "")
     # GNOME reads the body as markup: escape it so that the text shows as it is.
     body = html.escape("\n\n".join(lines), quote=False)
+    command = [notify_send, "-u", "critical", "-a", "daybook", "-h", f"string:desktop-entry:{APP_ID}",
+               "--", summary, body]
     try:
-        command = [notify_send, "-u", "critical", "-a", "daybook", "--", summary, body]
         return subprocess.run(command, timeout=NOTIFY_TIMEOUT).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -207,10 +267,10 @@ def notify(result: Scan, now: datetime, state: Path, notify_send: str, session: 
     """Show the due items that have not shown today. Return the exit code."""
     if not session():
         return 0
-    state.mkdir(parents=True, exist_ok=True)
-    with open(state / "lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        shown = load_state(state / "shown.json")
+    with closing(open_state(state)) as db:
+        # The write lock stops a second run until this run commits. A close without commit rolls back.
+        db.execute("BEGIN IMMEDIATE")
+        shown = {row[:4]: row[4] for row in db.execute("SELECT path, date, time, text, shown FROM shown")}
         today = f"{now:%Y-%m-%d}"
         due = [i for i in result.items if i.when <= now and shown.get(i.key()) != today]
         if not due:
@@ -218,21 +278,48 @@ def notify(result: Scan, now: datetime, state: Path, notify_send: str, session: 
         if not send(notify_send, due):
             return 1
         current = {i.key() for i in result.items}
-        shown = {k: v for k, v in shown.items() if k in current} | {i.key(): today for i in due}
-        write_state(state / "shown.json", shown)
+        db.executemany("DELETE FROM shown WHERE path = ? AND date = ? AND time = ? AND text = ?",
+                       [key for key in shown if key not in current])
+        db.executemany("INSERT OR REPLACE INTO shown VALUES (?, ?, ?, ?, ?)", [(*i.key(), today) for i in due])
+        db.execute("COMMIT")
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["list", "notify"])
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="print the items, the errors and the warnings").add_argument(
+        "--json", action="store_true", help="print JSON for a user interface")
+    commands.add_parser("notify", help="show one desktop notification for the due items")
+    for name, help in (("done", "change Remind: to Reminded:"), ("postpone", "change the date of the line")):
+        command = commands.add_parser(name, help=help)
+        command.add_argument("path", type=Path)
+        command.add_argument("line", type=int)
+        command.add_argument("raw", help="the line as `list --json` gave it")
+        if name == "postpone":
+            command.add_argument("date", help="the new date YYYY-MM-DD")
     args = parser.parse_args()
+
+    try:
+        if args.command == "done":
+            done(args.path, args.line, args.raw)
+            return 0
+        if args.command == "postpone":
+            postpone(args.path, args.line, args.raw, args.date)
+            return 0
+    except (OSError, ValueError) as e:
+        print(f"daybook-remind: {e}", file=sys.stderr)
+        return 1
+
     now = datetime.now()
     result = scan(DAYBOOK, ACTIONS, now.date())
-    if args.command == "list":
+    if args.command == "notify":
+        return notify(result, now, STATE, NOTIFY_SEND, session_active)
+    if args.json:
+        json.dump(to_json(result, now), sys.stdout, ensure_ascii=False)
+    else:
         list_items(result, now)
-        return 0
-    return notify(result, now, STATE, NOTIFY_SEND, session_active)
+    return 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=daybook
+Comment=Reminders from the daybook memos and the Ziba cards
+Exec=gjs -m @APP_DIR@/main.js
+Icon=alarm-symbolic
+Terminal=false
+Categories=Utility;
+StartupNotify=true

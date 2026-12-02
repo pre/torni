@@ -1,0 +1,9 @@
+{
+  "uuid": "daybook@repo.pet",
+  "name": "daybook",
+  "description": "Shows the number of due reminders from the daybook memos in the top bar. A click opens the daybook window. Needs the daybook-remind command.",
+  "shell-version": [
+    "46"
+  ],
+  "version-name": "0.1.0"
+}
