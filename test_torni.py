@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-import daybook_remind as dr
+import torni as dr
 
 NOW = datetime(2026, 12, 3, 9, 0)
 
@@ -163,7 +163,7 @@ class NotifyTest(Fixture):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
     def shown(self):
-        db = self.state / "daybook.db"
+        db = self.state / "torni.db"
         if not db.exists():
             return []
         with closing(sqlite3.connect(db)) as con:
@@ -218,7 +218,7 @@ class NotifyTest(Fixture):
     def test_damaged_state_starts_empty(self):
         self.memo("memo.md", "Remind: 2026-12-03 Again\n")
         self.state.mkdir()
-        (self.state / "daybook.db").write_bytes(b"not a database " * 100)
+        (self.state / "torni.db").write_bytes(b"not a database " * 100)
         self.assertEqual(self.notify(), 0)
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.shown(), [("09:00", "2026-12-03")])
@@ -236,7 +236,7 @@ class NotifyTest(Fixture):
         self.notify()
         escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         self.assertEqual(self.calls(), [[
-            "-u", "critical", "-a", "daybook", "-h", "string:desktop-entry:pet.repo.daybook", "--", "Daybook: 1 reminder",
+            "-u", "critical", "-a", "torni", "-h", "string:desktop-entry:pet.repo.torni", "--", "Torni: 1 reminder",
             f"2026-12-03 09:00 {escaped}\n{path}",
         ]])
         self.assertFalse((self.root / "pwned").exists())

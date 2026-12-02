@@ -1,6 +1,6 @@
-// A top bar button: the number of due reminders from `daybook-remind list --json`,
-// and "!" when a memo has a wrong Remind: line. A click opens the daybook window.
-// The extension only reads the JSON: daybook-remind holds the logic.
+// A top bar button: the number of due reminders from `torni list --json`,
+// and "!" when a memo has a wrong Remind: line. A click opens the torni window.
+// The extension only reads the JSON: torni holds the logic.
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -11,19 +11,19 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
 
-const APP = 'pet.repo.daybook.desktop';
-const COMMAND = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'daybook-remind']);
+const APP = 'pet.repo.torni.desktop';
+const COMMAND = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'torni']);
 const REFRESH_SECONDS = 60;
 
-export const DaybookButton = GObject.registerClass(
-class DaybookButton extends PanelMenu.Button {
+export const TorniButton = GObject.registerClass(
+class TorniButton extends PanelMenu.Button {
     _init(path) {
-        super._init(0.0, 'daybook', true);
-        this.accessible_name = 'daybook reminders';
+        super._init(0.0, 'torni', true);
+        this.accessible_name = 'torni reminders';
         this._label = new St.Label({y_align: Clutter.ActorAlign.CENTER, style: 'padding-left: 4px;', visible: false});
         const box = new St.BoxLayout();
         box.add_child(new St.Icon({
-            gicon: Gio.icon_new_for_string(`${path}/icons/daybook-symbolic.svg`),
+            gicon: Gio.icon_new_for_string(`${path}/icons/torni-symbolic.svg`),
             style_class: 'system-status-icon',
         }));
         box.add_child(this._label);
@@ -60,7 +60,7 @@ class DaybookButton extends PanelMenu.Button {
             this._show(`${due || ''}${data.errors.length ? '!' : ''}`);
         } catch (e) {
             if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-                this._show('!', `daybook-remind list --json failed: ${e.message}`);
+                this._show('!', `torni list --json failed: ${e.message}`);
         }
     }
 
@@ -68,7 +68,7 @@ class DaybookButton extends PanelMenu.Button {
         this._label.text = text;
         this._label.visible = text !== '';
         if (error)
-            console.warn(`daybook: ${error}`);
+            console.warn(`torni: ${error}`);
     }
 
     destroy() {

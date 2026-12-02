@@ -25,8 +25,8 @@ from pathlib import Path
 HOME = Path.home()
 DAYBOOK = HOME / "daybook"
 ACTIONS = HOME / "knowledge-base/wiki/actions"
-STATE = HOME / ".local/state/daybook-remind"
-APP_ID = "pet.repo.daybook"
+STATE = HOME / ".local/state/torni"
+APP_ID = "pet.repo.torni"
 NOTIFY_SEND = "/usr/bin/notify-send"
 NOTIFY_TIMEOUT = 10
 MAX_SHOWN = 5
@@ -228,9 +228,9 @@ def postpone(path: Path, number: int, raw: str, day: str) -> None:
 
 
 def open_state(state: Path) -> sqlite3.Connection:
-    """Open the notification state. A damaged database moves to daybook.db.broken."""
+    """Open the notification state. A damaged database moves to torni.db.broken."""
     state.mkdir(parents=True, exist_ok=True)
-    path = state / "daybook.db"
+    path = state / "torni.db"
     for attempt in range(2):
         db = sqlite3.connect(path, timeout=30, isolation_level=None)
         try:
@@ -241,17 +241,17 @@ def open_state(state: Path) -> sqlite3.Connection:
             db.close()
             if attempt:
                 raise
-            path.replace(path.with_name("daybook.db.broken"))
+            path.replace(path.with_name("torni.db.broken"))
 
 
 def send(notify_send: str, items: list[Item]) -> bool:
     lines = [f"{show(i)}\n{i.path}" for i in items[:MAX_SHOWN]]
     if len(items) > MAX_SHOWN:
         lines.append(f"{len(items) - MAX_SHOWN} more")
-    summary = f"Daybook: {len(items)} reminder" + ("s" if len(items) > 1 else "")
+    summary = f"Torni: {len(items)} reminder" + ("s" if len(items) > 1 else "")
     # GNOME reads the body as markup: escape it so that the text shows as it is.
     body = html.escape("\n\n".join(lines), quote=False)
-    command = [notify_send, "-u", "critical", "-a", "daybook", "-h", f"string:desktop-entry:{APP_ID}",
+    command = [notify_send, "-u", "critical", "-a", "torni", "-h", f"string:desktop-entry:{APP_ID}",
                "--", summary, body]
     try:
         return subprocess.run(command, timeout=NOTIFY_TIMEOUT).returncode == 0
@@ -308,7 +308,7 @@ def main() -> int:
             postpone(args.path, args.line, args.raw, args.date)
             return 0
     except (OSError, ValueError) as e:
-        print(f"daybook-remind: {e}", file=sys.stderr)
+        print(f"torni: {e}", file=sys.stderr)
         return 1
 
     now = datetime.now()

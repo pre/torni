@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs the top bar extension to DIR/daybook@repo.pet. It does not enable it.
+# Installs the top bar extension to DIR/torni@repo.pet. It does not enable it.
 #
 #   ext-install.sh SOURCE DIR
 #
@@ -13,10 +13,10 @@ if [[ $# -ne 2 || ! -f $1/extension.js ]]; then
   exit 2
 fi
 source=$1
-installed=$2/daybook@repo.pet
+installed=$2/torni@repo.pet
 
 mkdir -p "$2"
-new=$(mktemp -d "$2/.daybook-new.XXXXXX")
+new=$(mktemp -d "$2/.torni-new.XXXXXX")
 trap 'rm -rf "$new"' EXIT
 chmod 0755 "$new"
 cp -r "$source/extension.js" "$source/metadata.json" "$source/icons" "$new"

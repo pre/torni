@@ -1,6 +1,6 @@
-// The daybook window: the items of `daybook-remind list --json`, with buttons
+// The torni window: the items of `torni list --json`, with buttons
 // that open a memo, postpone a line or close it. Each change goes through
-// daybook-remind, so that this window holds no logic of its own.
+// torni, so that this window holds no logic of its own.
 //
 //   gjs -m main.js
 import Adw from 'gi://Adw?version=1';
@@ -12,11 +12,11 @@ import System from 'system';
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
 
 const HOME = GLib.get_home_dir();
-const COMMAND = GLib.build_filenamev([HOME, '.local', 'bin', 'daybook-remind']);
+const COMMAND = GLib.build_filenamev([HOME, '.local', 'bin', 'torni']);
 const GROUPS = ['Overdue', 'Due', 'Next'];
 const POSTPONE = [['Tomorrow', 1], ['In a week', 7]];
 
-const app = new Adw.Application({application_id: 'pet.repo.daybook'});
+const app = new Adw.Application({application_id: 'pet.repo.torni'});
 let window = null;
 let toasts = null;
 
@@ -25,7 +25,7 @@ async function run(args) {
         Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
     const [stdout, stderr] = await proc.communicate_utf8_async(null, null);
     if (!proc.get_successful())
-        throw new Error(stderr.trim() || `daybook-remind ${args[0]} failed`);
+        throw new Error(stderr.trim() || `torni ${args[0]} failed`);
     return stdout;
 }
 
@@ -142,7 +142,7 @@ async function load() {
 
 app.connect('activate', () => {
     if (!window) {
-        window = new Adw.ApplicationWindow({application: app, title: 'daybook', default_width: 760, default_height: 620});
+        window = new Adw.ApplicationWindow({application: app, title: 'torni', default_width: 760, default_height: 620});
         const header = new Adw.HeaderBar();
         header.pack_start(iconButton('view-refresh-symbolic', 'Read the memos again', () => load()));
         toasts = new Adw.ToastOverlay();

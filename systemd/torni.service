@@ -3,4 +3,4 @@ Description=Show the due reminders from daybook
 
 [Service]
 Type=oneshot
-ExecStart=%h/.local/bin/daybook-remind notify
+ExecStart=%h/.local/bin/torni notify

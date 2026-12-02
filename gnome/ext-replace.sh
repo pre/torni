@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Replaces the top bar button that runs in GNOME Shell with the version in
-# DIR/daybook@repo.pet, with no logout. Run it after ext-install.sh. It uses
+# DIR/torni@repo.pet, with no logout. Run it after ext-install.sh. It uses
 # the session bus of DBUS_SESSION_BUS_ADDRESS.
 #
 #   ext-replace.sh DIR
 set -euo pipefail
 
-uuid=daybook@repo.pet
+uuid=torni@repo.pet
 installed=$1/$uuid
 active=1
 inactive=2
