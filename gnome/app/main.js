@@ -1,7 +1,7 @@
-// The torni window: the items of `torni list --json`, grouped into Now, Next
-// and Backlog, with clickable date pickers, clickable file paths, item copy,
-// open, done, drop and drag handles to reorder or move items between Now and
-// their home group. Each state change goes through torni.
+// The torni window: the items of `torni list --json`, grouped into Now, Next,
+// Waiting and Backlog, with clickable date pickers, clickable file paths, item
+// copy, open, done, drop and drag handles to reorder or move items between
+// groups. Each state change goes through torni.
 //
 //   gjs -m main.js
 import Adw from 'gi://Adw?version=1';
@@ -18,7 +18,7 @@ Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
 
 const HOME = GLib.get_home_dir();
 const COMMAND = GLib.getenv('TORNI_BIN') || GLib.build_filenamev([HOME, '.local', 'bin', 'torni']);
-const GROUPS = ['Now', 'Next', 'Backlog'];
+const GROUPS = ['Now', 'Next', 'Waiting', 'Backlog'];
 const QUICK_DATES = [['Today', 0], ['Tomorrow', 1], ['+1 week', 7]];
 const DEFAULT_WIDTH = 760;
 const CLAMP_MAX_WIDTH = 700;
@@ -55,7 +55,9 @@ const inDays = days => GLib.DateTime.new_now_local().add_days(days).format('%Y-%
 const itemText = item => `${item.text}\n${tilde(item.path)}`;
 const homeGroup = item => item.date ? 'Next' : 'Backlog';
 const canDropInto = (item, targetGroupName) =>
-    targetGroupName === 'Now' || targetGroupName === homeGroup(item);
+    targetGroupName === 'Now'
+    || targetGroupName === 'Waiting'
+    || targetGroupName === homeGroup(item);
 
 function parseIsoDate(text) {
     const match = ISO_DATE.exec(text.trim());
@@ -370,7 +372,7 @@ function clearAllDropIndicators() {
     }
 }
 
-function saveOrder() {
+function saveOrder(stateChange = null) {
     const payload = JSON.stringify(
         groupsState.flatMap(g => g.entries.map(e => ({
             path: e.item.path,
@@ -378,7 +380,24 @@ function saveOrder() {
             group: g.name,
         }))),
     );
-    saving = saving.then(() => run(['reorder'], payload)).catch(e => toast(e.message));
+    let failedStateChange = false;
+    saving = saving.then(async () => {
+        if (stateChange) {
+            await run(['set-state', stateChange.path, stateChange.state]);
+            toast(`Status set to ${stateChange.state}`);
+        }
+        await run(['reorder'], payload);
+    }).catch(e => {
+        toast(e.message);
+        if (stateChange)
+            failedStateChange = true;
+    });
+    if (stateChange) {
+        saving.then(() => {
+            if (failedStateChange)
+                load();
+        });
+    }
     return saving;
 }
 
@@ -405,6 +424,15 @@ function moveEntry(entry, toGroup, insertIdx) {
     if (fromGroup === toGroup && clampedIdx === fromIdx)
         return true;
 
+    let stateChange = null;
+    if (entry.item.line === null && (fromGroup.name === 'Waiting') !== (toGroup.name === 'Waiting')) {
+        const newState = toGroup.name === 'Waiting' ? 'waiting' : 'next';
+        entry.item.state = newState;
+        if (!entry.item.date && entry.dateLabel)
+            entry.dateLabel.label = newState;
+        stateChange = {path: entry.item.path, state: newState};
+    }
+
     const draggedRow = entry.row;
     GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
         draggedRow.remove_css_class('dragging');
@@ -416,7 +444,7 @@ function moveEntry(entry, toGroup, insertIdx) {
         toGroup.listBox.insert(draggedRow, clampedIdx);
         return GLib.SOURCE_REMOVE;
     });
-    saveOrder();
+    saveOrder(stateChange);
     return true;
 }
 
@@ -528,16 +556,18 @@ function itemRow(item, group, dateGroup) {
     const dateLabelClasses = item.date
         ? (item.overdue ? ['numeric', 'overdue-date'] : ['numeric', 'dim-label'])
         : ['caption', 'dim-label'];
+    const dateLabel = new Gtk.Label({
+        label: item.date || item.state || 'backlog',
+        xalign: 0,
+        css_classes: dateLabelClasses,
+    });
+    entry.dateLabel = dateLabel;
     const dateButton = new Gtk.Button({
         valign: Gtk.Align.CENTER,
         focus_on_click: false,
         css_classes: ['flat', 'date-button'],
         cursor: Gdk.Cursor.new_from_name('pointer', null),
-        child: new Gtk.Label({
-            label: item.date || item.state || 'backlog',
-            xalign: 0,
-            css_classes: dateLabelClasses,
-        }),
+        child: dateLabel,
     });
     labelled(dateButton, item.date ? 'Change date' : 'Set due date');
     dateButton.connect('clicked', () => openDatePicker(dateButton, item));
@@ -667,13 +697,15 @@ async function load() {
             const hasUndated = data.items.some(item => !item.date);
             const placeholders = {
                 Now: 'Drag items here to focus on them now',
-                Next: 'Drag dated items here to move them back from Now',
-                Backlog: 'Drag undated items here to move them back from Now',
+                Next: 'Drag dated items here to move them back',
+                Waiting: 'Drag items here that cannot be progressed now',
+                Backlog: 'Drag undated items here to move them back',
             };
 
             for (const name of GROUPS) {
                 const items = data.items.filter(item => item.group === name);
                 const showEmpty = name === 'Now'
+                    || name === 'Waiting'
                     || (name === 'Next' && hasDated)
                     || (name === 'Backlog' && hasUndated);
                 if (!items.length && !showEmpty)

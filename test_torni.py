@@ -201,25 +201,73 @@ class ZibaTest(Fixture):
         with self.assertRaises(ValueError):
             dr.drop_card(memo, kb_root=self.root / "kb")
 
+    def test_set_card_state_invokes_kb_action_set_and_rejects_unknown_state(self):
+        kb_root = self.root / "kb"
+        (kb_root / ".kb.json").write_text(json.dumps({"owner": "prepo"}))
+        tools = kb_root / "tools/kb"
+        tools.mkdir(parents=True)
+        log = self.root / "kb_call.json"
+        (tools / "__init__.py").write_text("")
+        (tools / "__main__.py").write_text(
+            "import json, sys\n"
+            f"open({str(log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+        )
+        card = self.card("sample.md", "title: Sample", "state: next")
+        dr.set_card_state(card, "waiting", kb_root=kb_root)
+        self.assertEqual(
+            json.loads(log.read_text()),
+            ["--root", str(kb_root), "action", "set", "/wiki/actions/sample.md", "waiting", "--by", "human:prepo"],
+        )
+        with self.assertRaises(ValueError):
+            dr.set_card_state(card, "bogus", kb_root=kb_root)
+
 
 class GroupTest(unittest.TestCase):
-    def test_dated_go_to_next_and_undated_go_to_backlog_unless_in_now(self):
-        old = dr.Item(TODAY - timedelta(days=1), "yesterday", Path("/m.md"))
-        due = dr.Item(TODAY, "today", Path("/m.md"))
-        later = dr.Item(TODAY + timedelta(days=1), "tomorrow", Path("/m.md"))
+    def test_groups_route_dated_undated_waiting_and_now(self):
+        old = dr.Item(TODAY - timedelta(days=1), "yesterday", Path("/m.md"), line=1, raw="Remind: 2026-12-02 yesterday")
+        due = dr.Item(TODAY, "today", Path("/m.md"), line=2, raw="Remind: 2026-12-03 today")
+        later = dr.Item(TODAY + timedelta(days=1), "tomorrow", Path("/m.md"), line=3, raw="Remind: 2026-12-04 tomorrow")
         backlog = dr.Item(None, "no date", Path("/c.md"), state="next")
+        dated_wait = dr.Item(TODAY, "wait dated", Path("/w1.md"), state="waiting")
+        undated_blocked = dr.Item(None, "blocked", Path("/w2.md"), state="blocked")
+        grouped = dr.groups([later, backlog, due, old, dated_wait, undated_blocked])
+        self.assertEqual(list(grouped), ["Now", "Next", "Waiting", "Backlog"])
         self.assertEqual(
-            dr.groups([later, backlog, due, old]),
-            {"Now": [], "Next": [old, due, later], "Backlog": [backlog]},
+            grouped,
+            {
+                "Now": [],
+                "Next": [old, due, later],
+                "Waiting": [dated_wait, undated_blocked],
+                "Backlog": [backlog],
+            },
         )
         layout = {
             later.layout_key(): ("Now", 0),
             backlog.layout_key(): ("Now", 1),
             old.layout_key(): ("Next", 2),
+            due.layout_key(): ("Waiting", 3),
+            dated_wait.layout_key(): ("Now", 4),
         }
         self.assertEqual(
-            dr.groups([later, backlog, due, old], layout),
-            {"Now": [later, backlog], "Next": [old, due], "Backlog": []},
+            dr.groups([later, backlog, due, old, dated_wait, undated_blocked], layout),
+            {
+                "Now": [later, backlog],
+                "Next": [old],
+                "Waiting": [due, dated_wait, undated_blocked],
+                "Backlog": [],
+            },
+        )
+
+    def test_ziba_card_leaves_waiting_when_state_becomes_next(self):
+        dated = dr.Item(TODAY, "dated", Path("/c1.md"), state="next")
+        undated = dr.Item(None, "undated", Path("/c2.md"), state="next")
+        layout = {
+            dated.layout_key(): ("Waiting", 0),
+            undated.layout_key(): ("Waiting", 1),
+        }
+        self.assertEqual(
+            dr.groups([dated, undated], layout),
+            {"Now": [], "Next": [dated], "Waiting": [], "Backlog": [undated]},
         )
 
 
@@ -270,6 +318,17 @@ class NotifyTest(Fixture):
         self.card("nodue.md", "title: Undated", "state: next")
         self.assertEqual(self.notify(), 0)
         self.assertEqual(self.calls(), [])
+
+    def test_waiting_items_never_trigger_notifications(self):
+        self.card("wait.md", "title: Wait dated", "state: waiting", "due: 2026-12-01")
+        self.card("blocked.md", "title: Blocked dated", "state: blocked", "due: 2026-12-03")
+        memo = self.memo("memo.md", "Remind: 2026-12-03 Daybook waiting\n")
+        dr.save_layout(self.state, [(str(memo), "Daybook waiting", "Waiting")])
+        self.assertEqual(self.notify(), 0)
+        self.assertEqual(self.calls(), [])
+        dr.save_layout(self.state, [(str(memo), "Daybook waiting", "Next")])
+        self.assertEqual(self.notify(), 0)
+        self.assertEqual(len(self.calls()), 1)
 
     def test_postponed_line_shows_on_the_new_date(self):
         path = self.memo("memo.md", "Remind: 2026-12-03 Move me\n")
@@ -334,7 +393,9 @@ class JsonTest(Fixture):
     def test_list_json_has_what_the_ui_needs(self):
         memo = self.memo("memo.md", "# T\n- Remind: 2026-12-02 Old\nRemind: 2026-12-04 Later\nRemind: 2026-02-30 Wrong\n")
         dated_card = self.card("dated.md", "title: Card", "state: next", "due: 2026-12-03")
-        backlog_card = self.card("backlog.md", "title: Undated", "state: waiting")
+        waiting_dated = self.card("wait-dated.md", "title: Waiting dated", "state: waiting", "due: 2026-12-01")
+        waiting_card = self.card("wait.md", "title: Undated wait", "state: waiting")
+        backlog_card = self.card("backlog.md", "title: Undated", "state: next")
         data = json.loads(json.dumps(dr.to_json(self.scan(), TODAY)))
         self.assertEqual(data["items"], [
             {
@@ -353,8 +414,18 @@ class JsonTest(Fixture):
                 "path": str(memo), "line": 3, "raw": "Remind: 2026-12-04 Later",
             },
             {
+                "group": "Waiting", "date": "2026-12-01", "overdue": True, "due": False,
+                "source": "ziba", "state": "waiting", "text": "Waiting dated",
+                "path": str(waiting_dated), "line": None, "raw": None,
+            },
+            {
+                "group": "Waiting", "date": None, "overdue": False, "due": False,
+                "source": "ziba", "state": "waiting", "text": "Undated wait",
+                "path": str(waiting_card), "line": None, "raw": None,
+            },
+            {
                 "group": "Backlog", "date": None, "overdue": False, "due": False,
-                "source": "ziba", "state": "waiting", "text": "Undated",
+                "source": "ziba", "state": "next", "text": "Undated",
                 "path": str(backlog_card), "line": None, "raw": None,
             },
         ])
@@ -412,6 +483,13 @@ class EditTest(Fixture):
         with mock.patch("sys.argv", ["torni", "drop", str(memo), "1"]), redirect_stderr(io.StringIO()):
             self.assertEqual(dr.main(), 1)
 
+    def test_cli_set_state_dispatches_to_set_card_state(self):
+        card = self.card("sample.md", "title: Sample", "state: next")
+        with mock.patch.object(dr, "set_card_state") as fake_set_state:
+            with mock.patch("sys.argv", ["torni", "set-state", str(card), "waiting"]):
+                self.assertEqual(dr.main(), 0)
+            fake_set_state.assert_called_once_with(card, "waiting")
+
 
 class LayoutTest(Fixture):
     def test_saved_layout_controls_now_membership_and_order_across_date_edits(self):
@@ -451,9 +529,13 @@ class LayoutTest(Fixture):
     def test_parse_layout_json_validates_entries(self):
         raw = json.dumps([
             {"path": "/a.md", "text": "Task", "group": "Now"},
+            {"path": "/w.md", "text": "Blocked", "group": "Waiting"},
             {"path": "/b.md", "text": "Other"},
         ])
-        self.assertEqual(dr.parse_layout_json(raw), [("/a.md", "Task", "Now"), ("/b.md", "Other", "")])
+        self.assertEqual(
+            dr.parse_layout_json(raw),
+            [("/a.md", "Task", "Now"), ("/w.md", "Blocked", "Waiting"), ("/b.md", "Other", "")],
+        )
         for bad in ("{}", "[1]", '[{"path": "/a.md"}]', '[{"path": "/a.md", "text": "x", "group": "Bogus"}]', "not json"):
             with self.assertRaises(ValueError):
                 dr.parse_layout_json(bad)

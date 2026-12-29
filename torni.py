@@ -5,11 +5,13 @@ A line `Remind: YYYY-MM-DD [HH:MM] <text>` at the start of a line in a daybook m
 item. Only the date `YYYY-MM-DD` matters; any clock time on an older line is ignored.
 Change `Remind:` to `Reminded:` to close it, or to `Dropped:` to drop it without doing it.
 Change the date to postpone it.
-Open Ziba action cards from ~/knowledge-base/wiki/actions/ also appear: cards with a `due:`
-date go to `Next`, and undated cards go to `Backlog`. Dragging an item into `Now` or
-reordering items persists in SQLite.
+Open Ziba action cards from ~/knowledge-base/wiki/actions/ also appear: cards with state
+`waiting` or `blocked` go to `Waiting`, other dated cards go to `Next`, and other undated
+cards go to `Backlog`. Dragging an item into `Now` or `Waiting`, or reordering items,
+persists in SQLite; dragging a Ziba card into or out of `Waiting` also updates its state.
 `list --json` is the interface for the user interfaces: they show its items and change
-a memo, a card or the display order only with `done`, `drop`, `postpone`, `set-due` and `reorder`.
+a memo, a card or the display order only with `done`, `drop`, `postpone`, `set-due`,
+`set-state` and `reorder`.
 """
 
 import argparse
@@ -37,9 +39,11 @@ NOTIFY_SEND = "/usr/bin/notify-send"
 NOTIFY_TIMEOUT = 10
 MAX_SHOWN = 5
 OPEN_STATES = {"inbox", "next", "doing", "waiting", "blocked"}
+WAITING_STATES = {"waiting", "blocked"}
+CARD_STATES = OPEN_STATES | {"done", "dropped"}
 STATE_RANK = {"doing": 0, "next": 1, "inbox": 2, "waiting": 3, "blocked": 4}
 PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
-GROUPS = ("Now", "Next", "Backlog")
+GROUPS = ("Now", "Next", "Waiting", "Backlog")
 
 REMIND = re.compile(r"(?:- )?Remind:(.*)")
 CLOSED_LINE = re.compile(r"(?:- )?(?:Reminded|Dropped):")
@@ -218,6 +222,18 @@ def ordered(
     )
 
 
+def item_group(item: Item, saved_group: str) -> str:
+    if item.line is None:
+        if item.state in WAITING_STATES:
+            return "Waiting"
+        if saved_group == "Now":
+            return "Now"
+        return "Next" if item.when is not None else "Backlog"
+    if saved_group in ("Now", "Waiting"):
+        return saved_group
+    return "Next"
+
+
 def groups(
     items: list[Item],
     layout: dict[tuple[str, str], tuple[str, int]] | None = None,
@@ -226,13 +242,7 @@ def groups(
     layout = layout or {}
     for item in items:
         saved_group, _ = layout.get(item.layout_key(), ("", 0))
-        if saved_group == "Now":
-            bucket = "Now"
-        elif item.when is not None:
-            bucket = "Next"
-        else:
-            bucket = "Backlog"
-        result[bucket].append(item)
+        result[item_group(item, saved_group)].append(item)
     for name in GROUPS:
         result[name] = ordered(result[name], layout)
     return result
@@ -267,7 +277,7 @@ def to_json(
             "group": group,
             "date": f"{i.when:%Y-%m-%d}" if i.when else None,
             "overdue": i.when is not None and i.when < today,
-            "due": i.when is not None and i.when <= today,
+            "due": group != "Waiting" and i.when is not None and i.when <= today,
             "source": "daybook" if i.line is not None else "ziba",
             "state": i.state,
             "text": i.text,
@@ -331,6 +341,8 @@ def kb_owner(kb_root: Path) -> str:
 
 def set_card_state(path: Path, state: str, kb_root: Path = KB_ROOT) -> None:
     """Change a Ziba action card state through Ziba's `kb action set` verb."""
+    if state not in CARD_STATES:
+        raise ValueError(f"unknown state {state!r}")
     resolved_actions = (kb_root / "wiki/actions").resolve()
     resolved_path = path.resolve()
     if resolved_path.parent != resolved_actions or not resolved_path.is_file():
@@ -495,7 +507,13 @@ def notify(result: Scan, today: date, state: Path, notify_send: str, session: Ca
         }
         day_str = f"{today:%Y-%m-%d}"
         due = ordered(
-            [i for i in result.items if i.when is not None and i.when <= today and shown.get(i.shown_key()) != day_str],
+            [
+                i for i in result.items
+                if i.when is not None
+                and i.when <= today
+                and item_group(i, layout.get(i.layout_key(), ("", 0))[0]) != "Waiting"
+                and shown.get(i.shown_key()) != day_str
+            ],
             layout,
         )
         if not due:
@@ -533,6 +551,9 @@ def main() -> int:
     set_due_cmd = commands.add_parser("set-due", help="set or clear the due date of a Ziba action card")
     set_due_cmd.add_argument("path", type=Path)
     set_due_cmd.add_argument("date", nargs="?", default="", help="YYYY-MM-DD, or omit to clear")
+    set_state_cmd = commands.add_parser("set-state", help="change the state of a Ziba action card")
+    set_state_cmd.add_argument("path", type=Path)
+    set_state_cmd.add_argument("state", choices=sorted(OPEN_STATES))
     args = parser.parse_args()
 
     try:
@@ -557,6 +578,9 @@ def main() -> int:
             return 0
         if args.command == "set-due":
             set_due(args.path, args.date)
+            return 0
+        if args.command == "set-state":
+            set_card_state(args.path, args.state)
             return 0
         if args.command == "reorder":
             save_layout(STATE, parse_layout_json(sys.stdin.read()))
