@@ -1,8 +1,9 @@
+import io
 import json
 import sqlite3
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
@@ -60,8 +61,13 @@ class LineTest(Fixture):
         self.assertEqual(s.errors, [])
         self.assertEqual([(i.when, i.text, i.path) for i in s.items], [(date(2026, 12, 3), "After the fences", path)])
 
-    def test_reminded_and_done_are_not_items(self):
-        self.memo("memo.md", "Reminded: 2026-12-03 Closed\nDone: 2026-12-03 Other use\n")
+    def test_reminded_dropped_and_done_are_not_items(self):
+        self.memo("memo.md", (
+            "Reminded: 2026-12-03 Closed\n"
+            "Dropped: 2026-12-03 Not doing\n"
+            "- Dropped: 2026-12-03 Bullet not doing\n"
+            "Done: 2026-12-03 Other use\n"
+        ))
         s = self.scan()
         self.assertEqual((s.items, s.errors), ([], []))
 
@@ -96,6 +102,7 @@ class FileTest(Fixture):
         future = self.memo("2026-12-04-later.md", "No line\n")
         self.memo("2026-12-05-open.md", "Remind: 2026-12-05 Later\n")
         self.memo("2026-12-05-closed.md", "Reminded: 2026-12-05 Later\n")
+        self.memo("2026-12-05-dropped.md", "Dropped: 2026-12-05 Later\n")
         self.memo("2026-12-03-today.md", "No line\n")
         self.memo("notes.md", "No line\n")
         s = self.scan()
@@ -170,6 +177,29 @@ class ZibaTest(Fixture):
         memo = self.memo("outside.md", "Remind: 2026-12-03 Outside\n")
         with self.assertRaises(ValueError):
             dr.done_card(memo, kb_root=self.root / "kb")
+
+    def test_drop_card_invokes_kb_action_set_dropped_as_owner(self):
+        kb_root = self.root / "kb"
+        (kb_root / ".kb.json").write_text(json.dumps({"owner": "prepo"}))
+        tools = kb_root / "tools/kb"
+        tools.mkdir(parents=True)
+        log = self.root / "kb_call.json"
+        (tools / "__init__.py").write_text("")
+        (tools / "__main__.py").write_text(
+            "import json, sys\n"
+            f"open({str(log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+        )
+        card = self.card("sample.md", "title: Sample", "state: next")
+        dr.drop_card(card, kb_root=kb_root)
+        self.assertEqual(
+            json.loads(log.read_text()),
+            ["--root", str(kb_root), "action", "set", "/wiki/actions/sample.md", "dropped", "--by", "human:prepo"],
+        )
+
+    def test_drop_card_refuses_file_outside_actions(self):
+        memo = self.memo("outside.md", "Remind: 2026-12-03 Outside\n")
+        with self.assertRaises(ValueError):
+            dr.drop_card(memo, kb_root=self.root / "kb")
 
 
 class GroupTest(unittest.TestCase):
@@ -338,6 +368,13 @@ class EditTest(Fixture):
         dr.done(path, 2, "- Remind: 2026-12-03 Close me")
         self.assertEqual(path.read_bytes(), b"# T\r\n- Reminded: 2026-12-03 Close me\r\nEnd\r\n")
 
+    def test_drop_marks_line_dropped_and_keeps_the_rest_of_the_file(self):
+        path = self.memo("memo.md", "# T\r\n- Remind: 2026-12-03 Drop me\r\nEnd\r\n")
+        dr.drop(path, 2, "- Remind: 2026-12-03 Drop me")
+        self.assertEqual(path.read_bytes(), b"# T\r\n- Dropped: 2026-12-03 Drop me\r\nEnd\r\n")
+        s = self.scan()
+        self.assertEqual((s.items, s.errors), ([], []))
+
     def test_postpone_changes_the_date_and_drops_the_time(self):
         path = self.memo("memo.md", "Remind: 2026-12-03 14:30 Later\n")
         dr.postpone(path, 1, "Remind: 2026-12-03 14:30 Later", "2026-12-07")
@@ -349,6 +386,8 @@ class EditTest(Fixture):
         line = "Remind: 2026-12-03 Edited by hand"
         edits = [
             lambda: dr.done(path, 2, "Remind: 2026-12-03 Old text"),
+            lambda: dr.drop(path, 2, "Remind: 2026-12-03 Old text"),
+            lambda: dr.drop(path, 1, "# Title"),
             lambda: dr.postpone(path, 9, line, "2026-12-07"),
             lambda: dr.postpone(path, 2, line, "2026-13-01"),
             lambda: dr.done(path, 1, "# Title"),
@@ -357,6 +396,21 @@ class EditTest(Fixture):
             with self.assertRaises(ValueError):
                 edit()
         self.assertEqual(path.read_text(), text)
+
+    def test_cli_drop_dispatches_daybook_ziba_and_rejects_missing_raw(self):
+        memo = self.memo("memo.md", "Remind: 2026-12-03 Drop via cli\n")
+        with mock.patch("sys.argv", ["torni", "drop", str(memo), "1", "Remind: 2026-12-03 Drop via cli"]):
+            self.assertEqual(dr.main(), 0)
+        self.assertEqual(memo.read_text(), "Dropped: 2026-12-03 Drop via cli\n")
+
+        card = self.card("sample.md", "title: Sample", "state: next")
+        with mock.patch.object(dr, "drop_card") as fake_drop_card:
+            with mock.patch("sys.argv", ["torni", "drop", str(card)]):
+                self.assertEqual(dr.main(), 0)
+            fake_drop_card.assert_called_once_with(card)
+
+        with mock.patch("sys.argv", ["torni", "drop", str(memo), "1"]), redirect_stderr(io.StringIO()):
+            self.assertEqual(dr.main(), 1)
 
 
 class LayoutTest(Fixture):

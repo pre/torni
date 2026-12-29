@@ -1,7 +1,7 @@
 // The torni window: the items of `torni list --json`, grouped into Now, Next
 // and Backlog, with clickable date pickers, clickable file paths, item copy,
-// open, done and drag handles to reorder or move items between Now and their
-// home group. Each state change goes through torni.
+// open, done, drop and drag handles to reorder or move items between Now and
+// their home group. Each state change goes through torni.
 //
 //   gjs -m main.js
 import Adw from 'gi://Adw?version=1';
@@ -560,9 +560,13 @@ function itemRow(item, group, dateGroup) {
         const line = [item.path, String(item.line), item.raw];
         actions.append(iconButton('object-select-symbolic', 'Done: change Remind: to Reminded:',
             () => change(['done', ...line], 'Done')));
+        actions.append(iconButton('user-trash-symbolic', 'Drop: change Remind: to Dropped:',
+            () => change(['drop', ...line], 'Dropped')));
     } else {
         actions.append(iconButton('object-select-symbolic', 'Done: mark Ziba action done',
             () => change(['done', item.path], 'Done')));
+        actions.append(iconButton('user-trash-symbolic', 'Drop: mark Ziba action dropped',
+            () => change(['drop', item.path], 'Dropped')));
     }
     layout.append(actions);
     return entry;

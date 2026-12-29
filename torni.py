@@ -3,12 +3,13 @@
 
 A line `Remind: YYYY-MM-DD [HH:MM] <text>` at the start of a line in a daybook memo is an
 item. Only the date `YYYY-MM-DD` matters; any clock time on an older line is ignored.
-Change `Remind:` to `Reminded:` to close it. Change the date to postpone it.
+Change `Remind:` to `Reminded:` to close it, or to `Dropped:` to drop it without doing it.
+Change the date to postpone it.
 Open Ziba action cards from ~/knowledge-base/wiki/actions/ also appear: cards with a `due:`
 date go to `Next`, and undated cards go to `Backlog`. Dragging an item into `Now` or
 reordering items persists in SQLite.
 `list --json` is the interface for the user interfaces: they show its items and change
-a memo, a card or the display order only with `done`, `postpone`, `set-due` and `reorder`.
+a memo, a card or the display order only with `done`, `drop`, `postpone`, `set-due` and `reorder`.
 """
 
 import argparse
@@ -41,7 +42,7 @@ PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
 GROUPS = ("Now", "Next", "Backlog")
 
 REMIND = re.compile(r"(?:- )?Remind:(.*)")
-REMINDED = re.compile(r"(?:- )?Reminded:")
+CLOSED_LINE = re.compile(r"(?:- )?(?:Reminded|Dropped):")
 REMIND_REST = re.compile(r"\s*(\S*)(?:\s+(\d{1,2}:\d{2})(?!\S))?\s*(.*)")
 ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
@@ -135,7 +136,7 @@ def scan_memo(path: Path, text: str, today: date, scan: Scan) -> None:
             continue
         if fence:
             continue
-        if REMINDED.match(line):
+        if CLOSED_LINE.match(line):
             has_line = True
         elif m := REMIND.match(line):
             has_line = True
@@ -304,6 +305,10 @@ def done(path: Path, number: int, raw: str) -> None:
     edit_line(path, number, raw, lambda line: line.replace("Remind:", "Reminded:", 1))
 
 
+def drop(path: Path, number: int, raw: str) -> None:
+    edit_line(path, number, raw, lambda line: line.replace("Remind:", "Dropped:", 1))
+
+
 def postpone(path: Path, number: int, raw: str, day: str) -> None:
     def change(line: str) -> str:
         m = REMIND.match(line)
@@ -324,8 +329,8 @@ def kb_owner(kb_root: Path) -> str:
     return os.environ.get("USER") or "owner"
 
 
-def done_card(path: Path, kb_root: Path = KB_ROOT) -> None:
-    """Mark a Ziba action card done through Ziba's `kb action set` verb."""
+def set_card_state(path: Path, state: str, kb_root: Path = KB_ROOT) -> None:
+    """Change a Ziba action card state through Ziba's `kb action set` verb."""
     resolved_actions = (kb_root / "wiki/actions").resolve()
     resolved_path = path.resolve()
     if resolved_path.parent != resolved_actions or not resolved_path.is_file():
@@ -336,12 +341,22 @@ def done_card(path: Path, kb_root: Path = KB_ROOT) -> None:
     owner = kb_owner(kb_root)
     cmd = [
         sys.executable, "-m", "kb", "--root", str(kb_root),
-        "action", "set", f"/wiki/actions/{resolved_path.name}", "done",
+        "action", "set", f"/wiki/actions/{resolved_path.name}", state,
         "--by", f"human:{owner}",
     ]
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if proc.returncode != 0:
         raise ValueError(proc.stderr.strip() or proc.stdout.strip() or "kb action set failed")
+
+
+def done_card(path: Path, kb_root: Path = KB_ROOT) -> None:
+    """Mark a Ziba action card done through Ziba's `kb action set` verb."""
+    set_card_state(path, "done", kb_root=kb_root)
+
+
+def drop_card(path: Path, kb_root: Path = KB_ROOT) -> None:
+    """Mark a Ziba action card dropped through Ziba's `kb action set` verb."""
+    set_card_state(path, "dropped", kb_root=kb_root)
 
 
 def set_due(path: Path, day: str) -> None:
@@ -506,6 +521,10 @@ def main() -> int:
     done_cmd.add_argument("path", type=Path)
     done_cmd.add_argument("line", type=int, nargs="?")
     done_cmd.add_argument("raw", nargs="?", help="the line as `list --json` gave it")
+    drop_cmd = commands.add_parser("drop", help="drop a daybook Remind: line or a Ziba action card")
+    drop_cmd.add_argument("path", type=Path)
+    drop_cmd.add_argument("line", type=int, nargs="?")
+    drop_cmd.add_argument("raw", nargs="?", help="the line as `list --json` gave it")
     postpone_cmd = commands.add_parser("postpone", help="change the date of a daybook Remind: line")
     postpone_cmd.add_argument("path", type=Path)
     postpone_cmd.add_argument("line", type=int)
@@ -524,6 +543,14 @@ def main() -> int:
                 done(args.path, args.line, args.raw)
             else:
                 raise ValueError("done takes either <path> (Ziba card) or <path> <line> <raw> (daybook)")
+            return 0
+        if args.command == "drop":
+            if args.line is None and args.raw is None:
+                drop_card(args.path)
+            elif args.line is not None and args.raw is not None:
+                drop(args.path, args.line, args.raw)
+            else:
+                raise ValueError("drop takes either <path> (Ziba card) or <path> <line> <raw> (daybook)")
             return 0
         if args.command == "postpone":
             postpone(args.path, args.line, args.raw, args.date)
