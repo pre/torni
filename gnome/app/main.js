@@ -1,7 +1,7 @@
-// The torni window: the items of `torni list --json`, with buttons
-// to copy a path or item, open a memo, postpone a line or close it,
-// and drag handles to reorder items. Each state change goes through
-// torni, so that this window holds no logic of its own.
+// The torni window: the items of `torni list --json`, with clickable file
+// paths, an item copy button, open, postpone, close and drag handles to
+// reorder items. Each state change goes through torni, so that this window
+// holds no logic of its own.
 //
 //   gjs -m main.js
 import Adw from 'gi://Adw?version=1';
@@ -11,6 +11,7 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Graphene from 'gi://Graphene?version=1.0';
 import Gtk from 'gi://Gtk?version=4.0';
+import Pango from 'gi://Pango';
 import System from 'system';
 
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
@@ -23,6 +24,7 @@ const DEFAULT_WIDTH = 760;
 const CLAMP_MAX_WIDTH = 700;
 const MAX_HEIGHT = 818;
 const MIN_HEADER_HEIGHT = 47;
+const COPIED_TIP_MS = 1500;
 
 const app = new Adw.Application({application_id: 'pet.repo.torni'});
 let window = null;
@@ -46,7 +48,7 @@ async function run(args, stdin = null) {
 const tilde = path => path.startsWith(`${HOME}/`) ? `~${path.slice(HOME.length)}` : path;
 const inDays = days => GLib.DateTime.new_now_local().add_days(days).format('%Y-%m-%d');
 const itemKey = item => ({path: item.path, date: item.date, time: item.time, text: item.text});
-const itemText = item => `${item.text}\n${item.date} ${item.time} ${tilde(item.path)}`;
+const itemText = item => `${item.text}\n${tilde(item.path)}`;
 
 function toast(text) {
     toasts.add_toast(new Adw.Toast({title: GLib.markup_escape_text(text, -1), timeout: 5}));
@@ -64,19 +66,48 @@ function iconButton(icon, label, onClick) {
     return labelled(button, label);
 }
 
-function copyButton(label, tooltip, onClick) {
-    const button = new Gtk.Button({
-        valign: Gtk.Align.CENTER,
-        css_classes: ['flat'],
-        child: new Adw.ButtonContent({icon_name: 'edit-copy-symbolic', label}),
+function showCopiedTip(widget) {
+    widget._dismissTip?.();
+    const popover = new Gtk.Popover({
+        has_arrow: true,
+        autohide: false,
+        can_focus: false,
+        position: Gtk.PositionType.TOP,
+        css_classes: ['copied-tip'],
+        child: new Gtk.Label({label: 'Copied to clipboard'}),
     });
-    button.connect('clicked', onClick);
-    return labelled(button, tooltip);
+    let timer = 0;
+    let destroyId = 0;
+    const dismiss = () => {
+        if (timer) {
+            GLib.source_remove(timer);
+            timer = 0;
+        }
+        if (destroyId) {
+            widget.disconnect(destroyId);
+            destroyId = 0;
+        }
+        if (popover.get_parent()) {
+            popover.popdown();
+            popover.unparent();
+        }
+        if (widget._dismissTip === dismiss)
+            widget._dismissTip = null;
+    };
+    widget._dismissTip = dismiss;
+    destroyId = widget.connect('destroy', dismiss);
+    popover.set_parent(widget);
+    popover.popup();
+    timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, COPIED_TIP_MS, () => {
+        timer = 0;
+        dismiss();
+        return GLib.SOURCE_REMOVE;
+    });
 }
 
-function copyText(text, message) {
+function copyText(text, anchor) {
     window.get_clipboard().set(text);
-    toast(message);
+    showCopiedTip(anchor);
 }
 
 function openFile(path) {
@@ -102,7 +133,18 @@ async function change(args, message) {
 function loadCss() {
     const css = new Gtk.CssProvider();
     css.load_from_string(`
+        .item-row { padding: 10px 12px; }
         .drag-handle { padding: 4px 2px; }
+        .path-button {
+            min-height: 0;
+            min-width: 0;
+            padding: 0;
+            background: none;
+            border: none;
+            font-weight: normal;
+        }
+        .path-button:hover label { text-decoration: underline; }
+        popover.copied-tip > contents { padding: 4px 8px; }
         row.dragging { opacity: 0.4; }
         row.drop-before { box-shadow: inset 0 2px 0 @accent_color; }
         row.drop-after { box-shadow: inset 0 -2px 0 @accent_color; }
@@ -129,7 +171,7 @@ function saveOrder() {
     return saving;
 }
 
-function attachDragAndDrop(row, item, group) {
+function makeDragHandle(row, item, group) {
     const handle = new Gtk.Box({
         valign: Gtk.Align.CENTER,
         css_classes: ['drag-handle'],
@@ -159,7 +201,6 @@ function attachDragAndDrop(row, item, group) {
         activeDrag = null;
     });
     handle.add_controller(dragSource);
-    row.add_prefix(handle);
 
     const dropTarget = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE);
     const onMotion = (_target, _x, y) => {
@@ -203,40 +244,93 @@ function attachDragAndDrop(row, item, group) {
         return true;
     });
     row.add_controller(dropTarget);
+    return handle;
 }
 
-function itemRow(item, group) {
-    const row = new Adw.ActionRow({
-        title: item.text,
-        subtitle: `${item.date} ${item.time}   ${tilde(item.path)}`,
-        use_markup: false,
+function itemRow(item, group, dateGroup) {
+    const row = new Gtk.ListBoxRow({activatable: false, selectable: false});
+    const layout = new Gtk.Box({
+        orientation: Gtk.Orientation.HORIZONTAL,
+        spacing: 12,
+        css_classes: ['item-row'],
     });
-    attachDragAndDrop(row, item, group);
-    row.add_suffix(copyButton('Path', 'Copy file path',
-        () => copyText(tilde(item.path), 'Copied path')));
-    row.add_suffix(copyButton('Item', 'Copy item',
-        () => copyText(itemText(item), 'Copied item')));
-    row.add_suffix(iconButton('external-link-symbolic', 'Open the memo', () => openFile(item.path)));
-    // A Ziba card has no line: change it in the knowledge base.
-    if (item.line === null)
-        return row;
+    row.child = layout;
 
-    const line = [item.path, String(item.line), item.raw];
-    const choices = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL});
-    const popover = new Gtk.Popover({child: choices});
-    for (const [label, days] of POSTPONE) {
-        const button = new Gtk.Button({label, css_classes: ['flat']});
-        button.connect('clicked', () => {
-            popover.popdown();
-            change(['postpone', ...line, inDays(days)], `Postponed to ${inDays(days)}`);
-        });
-        choices.append(button);
+    layout.append(makeDragHandle(row, item, group));
+
+    const dateBox = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        valign: Gtk.Align.CENTER,
+        spacing: 2,
+    });
+    dateBox.append(new Gtk.Label({
+        label: item.date,
+        xalign: 0,
+        css_classes: ['numeric', 'dim-label'],
+    }));
+    dateBox.append(new Gtk.Label({
+        label: item.time,
+        xalign: 0,
+        css_classes: ['caption', 'numeric', 'dim-label'],
+    }));
+    dateGroup.add_widget(dateBox);
+    layout.append(dateBox);
+
+    const body = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        hexpand: true,
+        valign: Gtk.Align.CENTER,
+        spacing: 3,
+    });
+    body.append(new Gtk.Label({
+        label: item.text,
+        xalign: 0,
+        wrap: true,
+        wrap_mode: Pango.WrapMode.WORD_CHAR,
+    }));
+    const pathButton = new Gtk.Button({
+        halign: Gtk.Align.FILL,
+        css_classes: ['flat', 'path-button'],
+        cursor: Gdk.Cursor.new_from_name('pointer', null),
+        child: new Gtk.Label({
+            label: tilde(item.path),
+            xalign: 0,
+            wrap: true,
+            wrap_mode: Pango.WrapMode.WORD_CHAR,
+            css_classes: ['caption', 'dim-label'],
+        }),
+    });
+    labelled(pathButton, 'Copy file path');
+    pathButton.connect('clicked', () => copyText(tilde(item.path), pathButton));
+    body.append(pathButton);
+    layout.append(body);
+
+    const actions = new Gtk.Box({spacing: 4, valign: Gtk.Align.CENTER});
+    const copyBtn = iconButton('edit-copy-symbolic', 'Copy item',
+        () => copyText(itemText(item), copyBtn));
+    actions.append(copyBtn);
+    actions.append(iconButton('external-link-symbolic', 'Open the memo', () => openFile(item.path)));
+
+    // A Ziba card has no line: change it in the knowledge base.
+    if (item.line !== null) {
+        const line = [item.path, String(item.line), item.raw];
+        const choices = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL});
+        const popover = new Gtk.Popover({child: choices});
+        for (const [label, days] of POSTPONE) {
+            const button = new Gtk.Button({label, css_classes: ['flat']});
+            button.connect('clicked', () => {
+                popover.popdown();
+                change(['postpone', ...line, inDays(days)], `Postponed to ${inDays(days)}`);
+            });
+            choices.append(button);
+        }
+        actions.append(labelled(new Gtk.MenuButton({
+            icon_name: 'alarm-symbolic', popover, valign: Gtk.Align.CENTER, css_classes: ['flat'],
+        }), 'Postpone'));
+        actions.append(iconButton('object-select-symbolic', 'Done: change Remind: to Reminded:',
+            () => change(['done', ...line], 'Done')));
     }
-    row.add_suffix(labelled(new Gtk.MenuButton({
-        icon_name: 'alarm-symbolic', popover, valign: Gtk.Align.CENTER, css_classes: ['flat'],
-    }), 'Postpone'));
-    row.add_suffix(iconButton('object-select-symbolic', 'Done: change Remind: to Reminded:',
-        () => change(['done', ...line], 'Done')));
+    layout.append(actions);
     return row;
 }
 
@@ -286,6 +380,7 @@ async function load() {
         }
 
         groupsState = [];
+        const dateGroup = new Gtk.SizeGroup({mode: Gtk.SizeGroupMode.HORIZONTAL});
         const content = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
             spacing: 24,
@@ -300,7 +395,7 @@ async function load() {
                 continue;
             const group = {name, listBox: null, entries: []};
             const rows = items.map(item => {
-                const row = itemRow(item, group);
+                const row = itemRow(item, group, dateGroup);
                 group.entries.push({item, row});
                 return row;
             });
