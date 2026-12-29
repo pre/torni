@@ -1,29 +1,43 @@
 // The torni window: the items of `torni list --json`, with buttons
-// that open a memo, postpone a line or close it. Each change goes through
+// to copy a path or item, open a memo, postpone a line or close it,
+// and drag handles to reorder items. Each state change goes through
 // torni, so that this window holds no logic of its own.
 //
 //   gjs -m main.js
 import Adw from 'gi://Adw?version=1';
+import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
+import Graphene from 'gi://Graphene?version=1.0';
 import Gtk from 'gi://Gtk?version=4.0';
 import System from 'system';
 
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
 
 const HOME = GLib.get_home_dir();
-const COMMAND = GLib.build_filenamev([HOME, '.local', 'bin', 'torni']);
+const COMMAND = GLib.getenv('TORNI_BIN') || GLib.build_filenamev([HOME, '.local', 'bin', 'torni']);
 const GROUPS = ['Overdue', 'Due', 'Next'];
 const POSTPONE = [['Tomorrow', 1], ['In a week', 7]];
+const DEFAULT_WIDTH = 760;
+const CLAMP_MAX_WIDTH = 700;
+const MAX_HEIGHT = 818;
+const MIN_HEADER_HEIGHT = 47;
 
 const app = new Adw.Application({application_id: 'pet.repo.torni'});
 let window = null;
 let toasts = null;
+let groupsState = [];
+let activeDrag = null;
+let saving = Promise.resolve();
+let loading = false;
 
-async function run(args) {
-    const proc = Gio.Subprocess.new([COMMAND, ...args],
-        Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
-    const [stdout, stderr] = await proc.communicate_utf8_async(null, null);
+async function run(args, stdin = null) {
+    let flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE;
+    if (stdin !== null)
+        flags |= Gio.SubprocessFlags.STDIN_PIPE;
+    const proc = Gio.Subprocess.new([COMMAND, ...args], flags);
+    const [stdout, stderr] = await proc.communicate_utf8_async(stdin, null);
     if (!proc.get_successful())
         throw new Error(stderr.trim() || `torni ${args[0]} failed`);
     return stdout;
@@ -31,6 +45,8 @@ async function run(args) {
 
 const tilde = path => path.startsWith(`${HOME}/`) ? `~${path.slice(HOME.length)}` : path;
 const inDays = days => GLib.DateTime.new_now_local().add_days(days).format('%Y-%m-%d');
+const itemKey = item => ({path: item.path, date: item.date, time: item.time, text: item.text});
+const itemText = item => `${item.text}\n${item.date} ${item.time} ${tilde(item.path)}`;
 
 function toast(text) {
     toasts.add_toast(new Adw.Toast({title: GLib.markup_escape_text(text, -1), timeout: 5}));
@@ -46,6 +62,21 @@ function iconButton(icon, label, onClick) {
     const button = new Gtk.Button({icon_name: icon, valign: Gtk.Align.CENTER, css_classes: ['flat']});
     button.connect('clicked', onClick);
     return labelled(button, label);
+}
+
+function copyButton(label, tooltip, onClick) {
+    const button = new Gtk.Button({
+        valign: Gtk.Align.CENTER,
+        css_classes: ['flat'],
+        child: new Adw.ButtonContent({icon_name: 'edit-copy-symbolic', label}),
+    });
+    button.connect('clicked', onClick);
+    return labelled(button, tooltip);
+}
+
+function copyText(text, message) {
+    window.get_clipboard().set(text);
+    toast(message);
 }
 
 function openFile(path) {
@@ -68,13 +99,124 @@ async function change(args, message) {
     await load();
 }
 
-function itemRow(item) {
+function loadCss() {
+    const css = new Gtk.CssProvider();
+    css.load_from_string(`
+        .drag-handle { padding: 4px 2px; }
+        row.dragging { opacity: 0.4; }
+        row.drop-before { box-shadow: inset 0 2px 0 @accent_color; }
+        row.drop-after { box-shadow: inset 0 -2px 0 @accent_color; }
+    `);
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+}
+
+function clearDropClasses(row) {
+    row.remove_css_class('drop-before');
+    row.remove_css_class('drop-after');
+}
+
+function clearAllDropIndicators() {
+    for (const group of groupsState) {
+        for (const entry of group.entries)
+            clearDropClasses(entry.row);
+    }
+}
+
+function saveOrder() {
+    const payload = JSON.stringify(groupsState.flatMap(g => g.entries.map(e => itemKey(e.item))));
+    saving = saving.then(() => run(['reorder'], payload)).catch(e => toast(e.message));
+    return saving;
+}
+
+function attachDragAndDrop(row, item, group) {
+    const handle = new Gtk.Box({
+        valign: Gtk.Align.CENTER,
+        css_classes: ['drag-handle'],
+        cursor: Gdk.Cursor.new_from_name('grab', null),
+    });
+    handle.append(new Gtk.Image({icon_name: 'list-drag-handle-symbolic', css_classes: ['dim-label']}));
+    labelled(handle, 'Drag to reorder');
+
+    const dragSource = new Gtk.DragSource({actions: Gdk.DragAction.MOVE});
+    dragSource.connect('prepare', (_source, x, y) => {
+        const [ok, pt] = handle.compute_point(row, new Graphene.Point({x, y}));
+        activeDrag = {
+            group,
+            row,
+            hotX: ok ? Math.round(pt.x) : Math.round(x),
+            hotY: ok ? Math.round(pt.y) : Math.round(y),
+        };
+        return Gdk.ContentProvider.new_for_value(JSON.stringify(itemKey(item)));
+    });
+    dragSource.connect('drag-begin', (source) => {
+        source.set_icon(Gtk.WidgetPaintable.new(row), activeDrag?.hotX ?? 0, activeDrag?.hotY ?? 0);
+        row.add_css_class('dragging');
+    });
+    dragSource.connect('drag-end', () => {
+        row.remove_css_class('dragging');
+        clearAllDropIndicators();
+        activeDrag = null;
+    });
+    handle.add_controller(dragSource);
+    row.add_prefix(handle);
+
+    const dropTarget = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE);
+    const onMotion = (_target, _x, y) => {
+        if (!activeDrag || activeDrag.group !== group)
+            return 0;
+        clearDropClasses(row);
+        if (activeDrag.row === row)
+            return Gdk.DragAction.MOVE;
+        row.add_css_class(y < row.get_height() / 2 ? 'drop-before' : 'drop-after');
+        return Gdk.DragAction.MOVE;
+    };
+    dropTarget.connect('enter', onMotion);
+    dropTarget.connect('motion', onMotion);
+    dropTarget.connect('leave', () => clearDropClasses(row));
+    dropTarget.connect('drop', (_target, _value, _x, y) => {
+        clearDropClasses(row);
+        if (!activeDrag || activeDrag.group !== group)
+            return false;
+        const draggedRow = activeDrag.row;
+        if (draggedRow === row)
+            return true;
+        const before = y < row.get_height() / 2;
+        const fromIdx = group.entries.findIndex(e => e.row === draggedRow);
+        if (fromIdx < 0)
+            return false;
+        const [entry] = group.entries.splice(fromIdx, 1);
+        const targetIdx = group.entries.findIndex(e => e.row === row);
+        const insertIdx = before ? targetIdx : targetIdx + 1;
+        group.entries.splice(insertIdx, 0, entry);
+        if (insertIdx === fromIdx)
+            return true;
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            draggedRow.remove_css_class('dragging');
+            if (draggedRow.get_parent() === group.listBox) {
+                group.listBox.remove(draggedRow);
+                group.listBox.insert(draggedRow, insertIdx);
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+        saveOrder();
+        return true;
+    });
+    row.add_controller(dropTarget);
+}
+
+function itemRow(item, group) {
     const row = new Adw.ActionRow({
         title: item.text,
         subtitle: `${item.date} ${item.time}   ${tilde(item.path)}`,
         use_markup: false,
     });
-    row.add_suffix(iconButton('document-open-symbolic', 'Open the memo', () => openFile(item.path)));
+    attachDragAndDrop(row, item, group);
+    row.add_suffix(copyButton('Path', 'Copy file path',
+        () => copyText(tilde(item.path), 'Copied path')));
+    row.add_suffix(copyButton('Item', 'Copy item',
+        () => copyText(itemText(item), 'Copied item')));
+    row.add_suffix(iconButton('external-link-symbolic', 'Open the memo', () => openFile(item.path)));
     // A Ziba card has no line: change it in the knowledge base.
     if (item.line === null)
         return row;
@@ -104,45 +246,95 @@ function problemRow(problem) {
         subtitle: tilde(problem.path) + (problem.line ? `:${problem.line}` : ''),
         use_markup: false,
     });
-    row.add_suffix(iconButton('document-open-symbolic', 'Open the file', () => openFile(problem.path)));
+    row.add_suffix(iconButton('external-link-symbolic', 'Open the file', () => openFile(problem.path)));
     return row;
 }
 
-function group(title, rows) {
-    const result = new Adw.PreferencesGroup({title});
-    rows.forEach(row => result.add(row));
-    return result;
+function section(title, rows) {
+    const box = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 12});
+    box.append(new Gtk.Label({label: title, xalign: 0, css_classes: ['heading']}));
+    const listBox = new Gtk.ListBox({css_classes: ['boxed-list'], selection_mode: Gtk.SelectionMode.NONE});
+    for (const row of rows)
+        listBox.append(row);
+    box.append(listBox);
+    return {box, listBox};
 }
 
 async function load() {
-    let data;
-    try {
-        data = JSON.parse(await run(['list', '--json']));
-    } catch (e) {
-        toasts.child = new Adw.StatusPage({
-            icon_name: 'dialog-error-symbolic',
-            title: 'Cannot read the reminders',
-            description: GLib.markup_escape_text(e.message, -1),
-        });
+    if (loading || activeDrag)
         return;
+    loading = true;
+    try {
+        await saving;
+        let data;
+        try {
+            data = JSON.parse(await run(['list', '--json']));
+        } catch (e) {
+            groupsState = [];
+            toasts.child = new Adw.StatusPage({
+                icon_name: 'dialog-error-symbolic',
+                title: 'Cannot read the reminders',
+                description: GLib.markup_escape_text(e.message, -1),
+            });
+            return;
+        }
+        const empty = !data.items.length && !data.errors.length && !data.warnings.length;
+        if (empty) {
+            groupsState = [];
+            toasts.child = new Adw.StatusPage({icon_name: 'object-select-symbolic', title: 'Nothing to remind'});
+            return;
+        }
+
+        groupsState = [];
+        const content = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 24,
+            margin_top: 24,
+            margin_bottom: 24,
+            margin_start: 12,
+            margin_end: 12,
+        });
+        for (const name of GROUPS) {
+            const items = data.items.filter(item => item.group === name);
+            if (!items.length)
+                continue;
+            const group = {name, listBox: null, entries: []};
+            const rows = items.map(item => {
+                const row = itemRow(item, group);
+                group.entries.push({item, row});
+                return row;
+            });
+            const sec = section(name, rows);
+            group.listBox = sec.listBox;
+            groupsState.push(group);
+            content.append(sec.box);
+        }
+        if (data.errors.length)
+            content.append(section('Errors', data.errors.map(problemRow)).box);
+        if (data.warnings.length)
+            content.append(section('Warnings', data.warnings.map(problemRow)).box);
+
+        const clamp = new Adw.Clamp({
+            maximum_size: CLAMP_MAX_WIDTH,
+            tightening_threshold: 480,
+            child: content,
+        });
+        toasts.child = new Gtk.ScrolledWindow({
+            hscrollbar_policy: Gtk.PolicyType.NEVER,
+            vscrollbar_policy: Gtk.PolicyType.AUTOMATIC,
+            propagate_natural_height: true,
+            max_content_height: MAX_HEIGHT - MIN_HEADER_HEIGHT,
+            child: clamp,
+        });
+    } finally {
+        loading = false;
     }
-    const page = new Adw.PreferencesPage();
-    for (const name of GROUPS) {
-        const items = data.items.filter(item => item.group === name);
-        if (items.length)
-            page.add(group(name, items.map(itemRow)));
-    }
-    if (data.errors.length)
-        page.add(group('Errors', data.errors.map(problemRow)));
-    if (data.warnings.length)
-        page.add(group('Warnings', data.warnings.map(problemRow)));
-    const empty = !data.items.length && !data.errors.length && !data.warnings.length;
-    toasts.child = empty ? new Adw.StatusPage({icon_name: 'object-select-symbolic', title: 'Nothing to remind'}) : page;
 }
 
-app.connect('activate', () => {
+app.connect('activate', async () => {
     if (!window) {
-        window = new Adw.ApplicationWindow({application: app, title: 'torni', default_width: 760, default_height: 620});
+        loadCss();
+        window = new Adw.ApplicationWindow({application: app, title: 'torni', default_width: DEFAULT_WIDTH});
         const header = new Adw.HeaderBar();
         header.pack_start(iconButton('view-refresh-symbolic', 'Read the memos again', () => load()));
         toasts = new Adw.ToastOverlay();
@@ -151,12 +343,12 @@ app.connect('activate', () => {
         window.content = view;
         // The memos change outside this window: read them again each time it comes to the front.
         window.connect('notify::is-active', () => {
-            if (window.is_active)
+            if (window.is_active && !activeDrag)
                 load();
         });
     }
+    await load();
     window.present();
-    load();
 });
 
 System.exit(await app.runAsync([System.programInvocationName, ...ARGV]));

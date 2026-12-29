@@ -287,5 +287,48 @@ class EditTest(Fixture):
         self.assertEqual(path.read_text(), text)
 
 
+class OrderTest(Fixture):
+    def test_saved_order_controls_group_order_and_puts_new_items_after(self):
+        memo = self.memo("memo.md", (
+            "Remind: 2026-12-01 First\n"
+            "Remind: 2026-12-02 Second\n"
+            "Remind: 2026-12-02 10:00 Third\n"
+            "Remind: 2026-12-05 Next A\n"
+            "Remind: 2026-12-06 Next B\n"
+        ))
+        items = self.scan().items
+        # Put Third before First, leave Second unranked, and reverse Next items.
+        keys = [items[2].key(), items[0].key(), items[4].key(), items[3].key()]
+        dr.save_order(self.state, keys)
+        order = dr.read_order(self.state)
+        grouped = dr.groups(items, NOW, order)
+        self.assertEqual([i.text for i in grouped["Overdue"]], ["Third", "First", "Second"])
+        self.assertEqual([i.text for i in grouped["Next"]], ["Next B", "Next A"])
+        data = dr.to_json(self.scan(), NOW, order)
+        self.assertEqual([i["text"] for i in data["items"]], ["Third", "First", "Second", "Next B", "Next A"])
+        self.assertTrue((self.state / "torni.db").exists())
+
+    def test_read_order_without_db_or_table_returns_empty_and_creates_nothing(self):
+        self.assertEqual(dr.read_order(self.state), {})
+        self.assertFalse(self.state.exists())
+        # An older database that has only the `shown` table still returns empty.
+        self.state.mkdir()
+        with closing(sqlite3.connect(self.state / "torni.db")) as db:
+            db.execute("CREATE TABLE shown (path TEXT, date TEXT, time TEXT, text TEXT, shown TEXT NOT NULL)")
+        self.assertEqual(dr.read_order(self.state), {})
+
+    def test_read_order_with_damaged_db_returns_empty(self):
+        self.state.mkdir()
+        (self.state / "torni.db").write_bytes(b"corrupt " * 100)
+        self.assertEqual(dr.read_order(self.state), {})
+
+    def test_parse_order_json_validates_entries(self):
+        raw = json.dumps([{"path": "/a.md", "date": "2026-12-03", "time": "09:00", "text": "Task"}])
+        self.assertEqual(dr.parse_order_json(raw), [("/a.md", "2026-12-03", "09:00", "Task")])
+        for bad in ("{}", "[1]", '[{"path": "/a.md"}]', "not json"):
+            with self.assertRaises(ValueError):
+                dr.parse_order_json(bad)
+
+
 if __name__ == "__main__":
     unittest.main()

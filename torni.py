@@ -4,7 +4,7 @@
 A line `Remind: YYYY-MM-DD [HH:MM] <text>` at the start of a line in a daybook memo is an
 item. Change `Remind:` to `Reminded:` to close it. Change the date to postpone it.
 `list --json` is the interface for the user interfaces: they show its items and change
-a memo only with `done` and `postpone`.
+a memo or the display order only with `done`, `postpone` and `reorder`.
 """
 
 import argparse
@@ -167,9 +167,16 @@ def scan(daybook: Path, actions: Path, today: date) -> Scan:
     return result
 
 
-def groups(items: list[Item], now: datetime) -> dict[str, list[Item]]:
+def ordered(items: list[Item], order: dict[tuple[str, str, str, str], int] | None = None) -> list[Item]:
+    if not order:
+        return sorted(items)
+    return sorted(items, key=lambda item: (item.key() not in order, order.get(item.key(), 0), item))
+
+
+def groups(items: list[Item], now: datetime,
+           order: dict[tuple[str, str, str, str], int] | None = None) -> dict[str, list[Item]]:
     result = {"Overdue": [], "Due": [], "Next": []}
-    for item in sorted(items):
+    for item in ordered(items, order):
         if item.when > now:
             result["Next"].append(item)
         else:
@@ -181,19 +188,20 @@ def show(item: Item) -> str:
     return f"{item.when:%Y-%m-%d %H:%M} {item.text}"
 
 
-def list_items(result: Scan, now: datetime) -> None:
-    sections = {title: [f"{show(i)}  {i.path}" for i in items] for title, items in groups(result.items, now).items()}
+def list_items(result: Scan, now: datetime, order: dict[tuple[str, str, str, str], int] | None = None) -> None:
+    sections = {title: [f"{show(i)}  {i.path}" for i in items]
+                for title, items in groups(result.items, now, order).items()}
     sections |= {"Errors": result.errors, "Warnings": result.warnings}
     for title, lines in sections.items():
         if lines:
             print(title, *(f"  {line}" for line in lines), sep="\n")
 
 
-def to_json(result: Scan, now: datetime) -> dict:
+def to_json(result: Scan, now: datetime, order: dict[tuple[str, str, str, str], int] | None = None) -> dict:
     items = [
         {"group": group, "date": f"{i.when:%Y-%m-%d}", "time": f"{i.when:%H:%M}", "text": i.text,
          "path": str(i.path), "line": i.line, "raw": i.raw}
-        for group, members in groups(result.items, now).items() for i in members
+        for group, members in groups(result.items, now, order).items() for i in members
     ]
     problems = lambda ps: [{"path": str(p.path), "line": p.line, "message": p.message} for p in ps]
     return {"items": items, "errors": problems(result.errors), "warnings": problems(result.warnings)}
@@ -236,12 +244,54 @@ def open_state(state: Path) -> sqlite3.Connection:
         try:
             db.execute("CREATE TABLE IF NOT EXISTS shown (path TEXT, date TEXT, time TEXT, text TEXT,"
                        " shown TEXT NOT NULL, PRIMARY KEY (path, date, time, text))")
+            db.execute("CREATE TABLE IF NOT EXISTS item_order (path TEXT, date TEXT, time TEXT, text TEXT,"
+                       " position INTEGER NOT NULL, PRIMARY KEY (path, date, time, text))")
             return db
         except sqlite3.DatabaseError:
             db.close()
             if attempt:
                 raise
             path.replace(path.with_name("torni.db.broken"))
+
+
+def read_order(state: Path) -> dict[tuple[str, str, str, str], int]:
+    """Read the saved display order from SQLite. Return an empty map if none exists."""
+    path = state / "torni.db"
+    if not path.exists():
+        return {}
+    try:
+        with closing(sqlite3.connect(path, timeout=30)) as db:
+            rows = db.execute("SELECT path, date, time, text, position FROM item_order").fetchall()
+    except sqlite3.DatabaseError:
+        return {}
+    return {row[:4]: row[4] for row in rows}
+
+
+def save_order(state: Path, keys: list[tuple[str, str, str, str]]) -> None:
+    """Save the display order of items to SQLite."""
+    with closing(open_state(state)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM item_order")
+        db.executemany(
+            "INSERT OR REPLACE INTO item_order VALUES (?, ?, ?, ?, ?)",
+            [(*key, position) for position, key in enumerate(keys)],
+        )
+        db.execute("COMMIT")
+
+
+def parse_order_json(raw: str) -> list[tuple[str, str, str, str]]:
+    data = json.loads(raw)
+    if not isinstance(data, list):
+        raise ValueError("expected a JSON list of items")
+    keys = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            raise ValueError("each entry must be a JSON object")
+        values = tuple(entry.get(k) for k in ("path", "date", "time", "text"))
+        if not all(isinstance(v, str) for v in values):
+            raise ValueError("each entry needs string fields: path, date, time, text")
+        keys.append(values)
+    return keys
 
 
 def send(notify_send: str, items: list[Item]) -> bool:
@@ -271,8 +321,9 @@ def notify(result: Scan, now: datetime, state: Path, notify_send: str, session: 
         # The write lock stops a second run until this run commits. A close without commit rolls back.
         db.execute("BEGIN IMMEDIATE")
         shown = {row[:4]: row[4] for row in db.execute("SELECT path, date, time, text, shown FROM shown")}
+        order = {row[:4]: row[4] for row in db.execute("SELECT path, date, time, text, position FROM item_order")}
         today = f"{now:%Y-%m-%d}"
-        due = [i for i in result.items if i.when <= now and shown.get(i.key()) != today]
+        due = ordered([i for i in result.items if i.when <= now and shown.get(i.key()) != today], order)
         if not due:
             return 0
         if not send(notify_send, due):
@@ -291,6 +342,7 @@ def main() -> int:
     commands.add_parser("list", help="print the items, the errors and the warnings").add_argument(
         "--json", action="store_true", help="print JSON for a user interface")
     commands.add_parser("notify", help="show one desktop notification for the due items")
+    commands.add_parser("reorder", help="save the display order of items from JSON on stdin")
     for name, help in (("done", "change Remind: to Reminded:"), ("postpone", "change the date of the line")):
         command = commands.add_parser(name, help=help)
         command.add_argument("path", type=Path)
@@ -307,6 +359,9 @@ def main() -> int:
         if args.command == "postpone":
             postpone(args.path, args.line, args.raw, args.date)
             return 0
+        if args.command == "reorder":
+            save_order(STATE, parse_order_json(sys.stdin.read()))
+            return 0
     except (OSError, ValueError) as e:
         print(f"torni: {e}", file=sys.stderr)
         return 1
@@ -315,10 +370,11 @@ def main() -> int:
     result = scan(DAYBOOK, ACTIONS, now.date())
     if args.command == "notify":
         return notify(result, now, STATE, NOTIFY_SEND, session_active)
+    order = read_order(STATE)
     if args.json:
-        json.dump(to_json(result, now), sys.stdout, ensure_ascii=False)
+        json.dump(to_json(result, now, order), sys.stdout, ensure_ascii=False)
     else:
-        list_items(result, now)
+        list_items(result, now, order)
     return 0
 
 
