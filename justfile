@@ -23,9 +23,10 @@ install: && enable-timer
     sed 's|@APP_DIR@|{{app_dir}}|' gnome/pet.repo.torni.desktop > "{{data_directory()}}/applications/pet.repo.torni.desktop"
     gnome/ext-install.sh gnome/extension "{{ext_dir}}"
 
-# Install as `install` does, then replace the running top bar button with no logout. An open window keeps its old code until it closes.
+# Install as `install` does, then replace the running top bar button and window with no logout.
 install-replace: install
     gnome/ext-replace.sh "{{ext_dir}}"
+    gnome/app-replace.sh "{{app_dir}}"
 
 # Start the timer that shows the notifications.
 enable-timer:
