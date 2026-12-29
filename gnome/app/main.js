@@ -30,11 +30,14 @@ const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const app = new Adw.Application({application_id: 'pet.repo.torni'});
 let window = null;
 let toasts = null;
+let scrolled = null;
+let clamp = null;
 let groupsState = [];
 let activeDrag = null;
 let activePopover = null;
 let saving = Promise.resolve();
 let loading = false;
+let reloadQueued = false;
 
 async function run(args, stdin = null) {
     let flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE;
@@ -71,6 +74,19 @@ function toast(text) {
     toasts.add_toast(new Adw.Toast({title: GLib.markup_escape_text(text, -1), timeout: 5}));
 }
 
+function clearFocusInside(widget) {
+    const focused = window?.get_focus();
+    if (focused && (focused === widget || focused.is_ancestor(widget)))
+        window.set_focus(null);
+}
+
+function showStatusPage(page) {
+    clearFocusInside(clamp);
+    clamp.child = null;
+    scrolled.vadjustment.value = 0;
+    toasts.child = page;
+}
+
 function labelled(widget, label) {
     widget.tooltip_text = label;
     widget.update_property([Gtk.AccessibleProperty.LABEL], [label]);
@@ -78,7 +94,12 @@ function labelled(widget, label) {
 }
 
 function iconButton(icon, label, onClick) {
-    const button = new Gtk.Button({icon_name: icon, valign: Gtk.Align.CENTER, css_classes: ['flat']});
+    const button = new Gtk.Button({
+        icon_name: icon,
+        valign: Gtk.Align.CENTER,
+        focus_on_click: false,
+        css_classes: ['flat'],
+    });
     button.connect('clicked', onClick);
     return labelled(button, label);
 }
@@ -387,6 +408,7 @@ function moveEntry(entry, toGroup, insertIdx) {
     const draggedRow = entry.row;
     GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
         draggedRow.remove_css_class('dragging');
+        clearFocusInside(draggedRow);
         if (draggedRow.get_parent() === fromGroup.listBox)
             fromGroup.listBox.remove(draggedRow);
         syncEmptyRow(fromGroup);
@@ -508,6 +530,7 @@ function itemRow(item, group, dateGroup) {
         : ['caption', 'dim-label'];
     const dateButton = new Gtk.Button({
         valign: Gtk.Align.CENTER,
+        focus_on_click: false,
         css_classes: ['flat', 'date-button'],
         cursor: Gdk.Cursor.new_from_name('pointer', null),
         child: new Gtk.Label({
@@ -535,6 +558,7 @@ function itemRow(item, group, dateGroup) {
     }));
     const pathButton = new Gtk.Button({
         halign: Gtk.Align.FILL,
+        focus_on_click: false,
         css_classes: ['flat', 'path-button'],
         cursor: Gdk.Cursor.new_from_name('pointer', null),
         child: new Gtk.Label({
@@ -556,17 +580,22 @@ function itemRow(item, group, dateGroup) {
     actions.append(copyBtn);
     actions.append(iconButton('external-link-symbolic', 'Open the memo', () => openFile(item.path)));
 
+    const removeRow = (args, message) => {
+        clearFocusInside(row);
+        row.sensitive = false;
+        change(args, message);
+    };
     if (item.line !== null) {
         const line = [item.path, String(item.line), item.raw];
         actions.append(iconButton('object-select-symbolic', 'Done: change Remind: to Reminded:',
-            () => change(['done', ...line], 'Done')));
+            () => removeRow(['done', ...line], 'Done')));
         actions.append(iconButton('user-trash-symbolic', 'Drop: change Remind: to Dropped:',
-            () => change(['drop', ...line], 'Dropped')));
+            () => removeRow(['drop', ...line], 'Dropped')));
     } else {
         actions.append(iconButton('object-select-symbolic', 'Done: mark Ziba action done',
-            () => change(['done', item.path], 'Done')));
+            () => removeRow(['done', item.path], 'Done')));
         actions.append(iconButton('user-trash-symbolic', 'Drop: mark Ziba action dropped',
-            () => change(['drop', item.path], 'Dropped')));
+            () => removeRow(['drop', item.path], 'Dropped')));
     }
     layout.append(actions);
     return entry;
@@ -593,85 +622,85 @@ function section(title, rows) {
 }
 
 async function load() {
-    if (loading || activeDrag || activePopover)
+    if (activeDrag || activePopover)
         return;
+    if (loading) {
+        reloadQueued = true;
+        return;
+    }
     loading = true;
     try {
-        await saving;
-        let data;
-        try {
-            data = JSON.parse(await run(['list', '--json']));
-        } catch (e) {
-            groupsState = [];
-            toasts.child = new Adw.StatusPage({
-                icon_name: 'dialog-error-symbolic',
-                title: 'Cannot read the reminders',
-                description: GLib.markup_escape_text(e.message, -1),
-            });
-            return;
-        }
-        const empty = !data.items.length && !data.errors.length && !data.warnings.length;
-        if (empty) {
-            groupsState = [];
-            toasts.child = new Adw.StatusPage({icon_name: 'object-select-symbolic', title: 'Nothing to remind'});
-            return;
-        }
-
-        groupsState = [];
-        const dateGroup = new Gtk.SizeGroup({mode: Gtk.SizeGroupMode.HORIZONTAL});
-        const content = new Gtk.Box({
-            orientation: Gtk.Orientation.VERTICAL,
-            spacing: 24,
-            margin_top: 24,
-            margin_bottom: 24,
-            margin_start: 12,
-            margin_end: 12,
-        });
-
-        const hasDated = data.items.some(item => Boolean(item.date));
-        const hasUndated = data.items.some(item => !item.date);
-        const placeholders = {
-            Now: 'Drag items here to focus on them now',
-            Next: 'Drag dated items here to move them back from Now',
-            Backlog: 'Drag undated items here to move them back from Now',
-        };
-
-        for (const name of GROUPS) {
-            const items = data.items.filter(item => item.group === name);
-            const showEmpty = name === 'Now'
-                || (name === 'Next' && hasDated)
-                || (name === 'Backlog' && hasUndated);
-            if (!items.length && !showEmpty)
+        do {
+            reloadQueued = false;
+            await saving;
+            let data;
+            try {
+                data = JSON.parse(await run(['list', '--json']));
+            } catch (e) {
+                groupsState = [];
+                showStatusPage(new Adw.StatusPage({
+                    icon_name: 'dialog-error-symbolic',
+                    title: 'Cannot read the reminders',
+                    description: GLib.markup_escape_text(e.message, -1),
+                }));
                 continue;
-            const group = {name, listBox: null, entries: [], emptyRow: null};
-            const rows = items.map(item => {
-                const entry = itemRow(item, group, dateGroup);
-                group.entries.push(entry);
-                return entry.row;
-            });
-            group.emptyRow = makeEmptyDropRow(group, placeholders[name]);
-            const sec = section(name, rows.length ? rows : [group.emptyRow]);
-            group.listBox = sec.listBox;
-            groupsState.push(group);
-            content.append(sec.box);
-        }
-        if (data.errors.length)
-            content.append(section('Errors', data.errors.map(problemRow)).box);
-        if (data.warnings.length)
-            content.append(section('Warnings', data.warnings.map(problemRow)).box);
+            }
+            const empty = !data.items.length && !data.errors.length && !data.warnings.length;
+            if (empty) {
+                groupsState = [];
+                showStatusPage(new Adw.StatusPage({icon_name: 'object-select-symbolic', title: 'Nothing to remind'}));
+                continue;
+            }
 
-        const clamp = new Adw.Clamp({
-            maximum_size: CLAMP_MAX_WIDTH,
-            tightening_threshold: 480,
-            child: content,
-        });
-        toasts.child = new Gtk.ScrolledWindow({
-            hscrollbar_policy: Gtk.PolicyType.NEVER,
-            vscrollbar_policy: Gtk.PolicyType.AUTOMATIC,
-            propagate_natural_height: true,
-            max_content_height: MAX_HEIGHT - MIN_HEADER_HEIGHT,
-            child: clamp,
-        });
+            groupsState = [];
+            const dateGroup = new Gtk.SizeGroup({mode: Gtk.SizeGroupMode.HORIZONTAL});
+            const content = new Gtk.Box({
+                orientation: Gtk.Orientation.VERTICAL,
+                spacing: 24,
+                margin_top: 24,
+                margin_bottom: 24,
+                margin_start: 12,
+                margin_end: 12,
+            });
+
+            const hasDated = data.items.some(item => Boolean(item.date));
+            const hasUndated = data.items.some(item => !item.date);
+            const placeholders = {
+                Now: 'Drag items here to focus on them now',
+                Next: 'Drag dated items here to move them back from Now',
+                Backlog: 'Drag undated items here to move them back from Now',
+            };
+
+            for (const name of GROUPS) {
+                const items = data.items.filter(item => item.group === name);
+                const showEmpty = name === 'Now'
+                    || (name === 'Next' && hasDated)
+                    || (name === 'Backlog' && hasUndated);
+                if (!items.length && !showEmpty)
+                    continue;
+                const group = {name, listBox: null, entries: [], emptyRow: null};
+                const rows = items.map(item => {
+                    const entry = itemRow(item, group, dateGroup);
+                    group.entries.push(entry);
+                    return entry.row;
+                });
+                group.emptyRow = makeEmptyDropRow(group, placeholders[name]);
+                const sec = section(name, rows.length ? rows : [group.emptyRow]);
+                group.listBox = sec.listBox;
+                groupsState.push(group);
+                content.append(sec.box);
+            }
+            if (data.errors.length)
+                content.append(section('Errors', data.errors.map(problemRow)).box);
+            if (data.warnings.length)
+                content.append(section('Warnings', data.warnings.map(problemRow)).box);
+
+            // Clear focus before swapping the list so GtkViewport does not scroll to a refocused row.
+            clearFocusInside(clamp);
+            clamp.child = content;
+            if (toasts.child !== scrolled)
+                toasts.child = scrolled;
+        } while (reloadQueued && !activeDrag && !activePopover);
     } finally {
         loading = false;
     }
@@ -683,6 +712,17 @@ app.connect('activate', async () => {
         window = new Adw.ApplicationWindow({application: app, title: 'torni', default_width: DEFAULT_WIDTH});
         const header = new Adw.HeaderBar();
         header.pack_start(iconButton('view-refresh-symbolic', 'Read the memos again', () => load()));
+        clamp = new Adw.Clamp({
+            maximum_size: CLAMP_MAX_WIDTH,
+            tightening_threshold: 480,
+        });
+        scrolled = new Gtk.ScrolledWindow({
+            hscrollbar_policy: Gtk.PolicyType.NEVER,
+            vscrollbar_policy: Gtk.PolicyType.AUTOMATIC,
+            propagate_natural_height: true,
+            max_content_height: MAX_HEIGHT - MIN_HEADER_HEIGHT,
+            child: clamp,
+        });
         toasts = new Adw.ToastOverlay();
         const view = new Adw.ToolbarView({content: toasts});
         view.add_top_bar(header);
