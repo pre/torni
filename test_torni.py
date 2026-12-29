@@ -1,17 +1,15 @@
 import json
-import os
 import sqlite3
 import tempfile
-import time
 import unittest
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
 
 import torni as dr
 
-NOW = datetime(2026, 12, 3, 9, 0)
+TODAY = date(2026, 12, 3)
 
 
 class Fixture(unittest.TestCase):
@@ -31,7 +29,12 @@ class Fixture(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
-    def scan(self, today=NOW.date()):
+    def card(self, name, *fields):
+        path = self.actions / name
+        path.write_text("---\ntype: Action\n" + "".join(f + "\n" for f in fields) + "---\ndue: 2020-01-01\n", "utf-8")
+        return path
+
+    def scan(self, today=TODAY):
         return dr.scan(self.daybook, self.actions, today)
 
 
@@ -40,9 +43,9 @@ class LineTest(Fixture):
         path = self.memo("a/memo.md", "Remind: 2026-12-03 13:30 With time\n- Remind: 2026-12-04 No time\n")
         s = self.scan()
         self.assertEqual(s.errors, [])
-        self.assertEqual(s.items, [
-            dr.Item(datetime(2026, 12, 3, 13, 30), "With time", path),
-            dr.Item(datetime(2026, 12, 4, 9, 0), "No time", path),
+        self.assertEqual([(i.when, i.text, i.path) for i in s.items], [
+            (date(2026, 12, 3), "With time", path),
+            (date(2026, 12, 4), "No time", path),
         ])
 
     def test_ignores_lines_in_fences_in_quotes_and_in_the_middle(self):
@@ -55,7 +58,7 @@ class LineTest(Fixture):
         ))
         s = self.scan()
         self.assertEqual(s.errors, [])
-        self.assertEqual(s.items, [dr.Item(datetime(2026, 12, 3, 9, 0), "After the fences", path)])
+        self.assertEqual([(i.when, i.text, i.path) for i in s.items], [(date(2026, 12, 3), "After the fences", path)])
 
     def test_reminded_and_done_are_not_items(self):
         self.memo("memo.md", "Reminded: 2026-12-03 Closed\nDone: 2026-12-03 Other use\n")
@@ -101,19 +104,22 @@ class FileTest(Fixture):
 
 
 class ZibaTest(Fixture):
-    def card(self, name, *fields):
-        path = self.actions / name
-        path.write_text("---\ntype: Action\n" + "".join(f + "\n" for f in fields) + "---\ndue: 2020-01-01\n", "utf-8")
-        return path
-
-    def test_reads_only_open_cards_with_a_date(self):
-        open_card = self.card("open.md", 'title: "Ping someone"', "state: next", "due: 2026-11-26")
+    def test_reads_open_cards_with_and_without_due_date(self):
+        dated = self.card("open.md", 'title: "Ping someone"', "state: next", "due: 2026-11-26")
+        undated_next = self.card("nodue-next.md", "title: Do thing", "state: next", "priority: high")
+        undated_wait = self.card("nodue-wait.md", "title: Wait for reply", "state: waiting")
         self.card("done.md", "title: Done", "state: done", "due: 2026-11-26")
         self.card("dropped.md", "title: Dropped", "state: dropped", "due: 2026-11-26")
         wrong = self.card("wrong.md", "title: Wrong", "state: waiting", "due: 2026-13-01")
-        self.card("nodue.md", "title: No due", "state: doing")
         s = self.scan()
-        self.assertEqual(s.items, [dr.Item(datetime(2026, 11, 26, 9, 0), "Ping someone", open_card)])
+        self.assertEqual(
+            [(i.when, i.text, i.path, i.state) for i in s.items],
+            [
+                (date(2026, 11, 26), "Ping someone", dated, "next"),
+                (None, "Do thing", undated_next, "next"),
+                (None, "Wait for reply", undated_wait, "waiting"),
+            ],
+        )
         self.assertEqual(len(s.errors), 1)
         self.assertTrue(str(s.errors[0]).startswith(f"{wrong} "))
 
@@ -122,23 +128,69 @@ class ZibaTest(Fixture):
         s = self.scan()
         self.assertEqual((s.items, s.errors), ([], []))
 
+    def test_set_due_updates_inserts_and_clears_frontmatter(self):
+        card = self.card("task.md", "title: Task", "state: next", "priority: normal")
+        dr.set_due(card, "2026-12-20")
+        self.assertIn("due: 2026-12-20\n", card.read_text())
+        dr.set_due(card, "2027-01-05")
+        content = card.read_text()
+        self.assertIn("due: 2027-01-05\n", content)
+        self.assertNotIn("2026-12-20", content)
+        # Body text after --- stays intact.
+        self.assertTrue(content.endswith("---\ndue: 2020-01-01\n"))
+        dr.set_due(card, "")
+        fm = dr.front_matter(card.read_text())
+        self.assertNotIn("due", fm)
+        self.assertTrue(card.read_text().endswith("---\ndue: 2020-01-01\n"))
+
+    def test_set_due_rejects_invalid_date(self):
+        card = self.card("task.md", "title: Task", "state: next")
+        with self.assertRaises(ValueError):
+            dr.set_due(card, "2026-02-30")
+
+    def test_done_card_invokes_kb_action_set_as_owner(self):
+        kb_root = self.root / "kb"
+        (kb_root / ".kb.json").write_text(json.dumps({"owner": "prepo"}))
+        tools = kb_root / "tools/kb"
+        tools.mkdir(parents=True)
+        log = self.root / "kb_call.json"
+        (tools / "__init__.py").write_text("")
+        (tools / "__main__.py").write_text(
+            "import json, sys\n"
+            f"open({str(log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+        )
+        card = self.card("sample.md", "title: Sample", "state: next")
+        dr.done_card(card, kb_root=kb_root)
+        self.assertEqual(
+            json.loads(log.read_text()),
+            ["--root", str(kb_root), "action", "set", "/wiki/actions/sample.md", "done", "--by", "human:prepo"],
+        )
+
+    def test_done_card_refuses_file_outside_actions(self):
+        memo = self.memo("outside.md", "Remind: 2026-12-03 Outside\n")
+        with self.assertRaises(ValueError):
+            dr.done_card(memo, kb_root=self.root / "kb")
+
 
 class GroupTest(unittest.TestCase):
-    def test_due_now_due_in_one_minute_and_due_yesterday(self):
-        due = dr.Item(NOW, "now", Path("/m.md"))
-        later = dr.Item(NOW + timedelta(minutes=1), "later", Path("/m.md"))
-        old = dr.Item(NOW - timedelta(days=1), "yesterday", Path("/m.md"))
-        self.assertEqual(dr.groups([later, due, old], NOW), {"Overdue": [old], "Due": [due], "Next": [later]})
-
-    def test_local_time_on_the_summer_time_change(self):
-        # Finland moves the clock from 03:00 to 04:00 on 2027-03-28, so 09:00 is 06:00 UTC.
-        self.addCleanup(time.tzset)
-        with mock.patch.dict(os.environ, {"TZ": "Europe/Helsinki"}):
-            time.tzset()
-            nine = dr.Item(datetime(2027, 3, 28, 9, 0), "nine", Path("/m.md"))
-            local = lambda utc: datetime.fromtimestamp(datetime.fromisoformat(utc).timestamp())
-            self.assertEqual(dr.groups([nine], local("2027-03-28T06:00+00:00"))["Due"], [nine])
-            self.assertEqual(dr.groups([nine], local("2027-03-28T05:59+00:00"))["Next"], [nine])
+    def test_dated_go_to_next_and_undated_go_to_backlog_unless_in_now(self):
+        old = dr.Item(TODAY - timedelta(days=1), "yesterday", Path("/m.md"))
+        due = dr.Item(TODAY, "today", Path("/m.md"))
+        later = dr.Item(TODAY + timedelta(days=1), "tomorrow", Path("/m.md"))
+        backlog = dr.Item(None, "no date", Path("/c.md"), state="next")
+        self.assertEqual(
+            dr.groups([later, backlog, due, old]),
+            {"Now": [], "Next": [old, due, later], "Backlog": [backlog]},
+        )
+        layout = {
+            later.layout_key(): ("Now", 0),
+            backlog.layout_key(): ("Now", 1),
+            old.layout_key(): ("Next", 2),
+        }
+        self.assertEqual(
+            dr.groups([later, backlog, due, old], layout),
+            {"Now": [later, backlog], "Next": [old, due], "Backlog": []},
+        )
 
 
 class NotifyTest(Fixture):
@@ -167,31 +219,37 @@ class NotifyTest(Fixture):
         if not db.exists():
             return []
         with closing(sqlite3.connect(db)) as con:
-            return con.execute("SELECT time, shown FROM shown").fetchall()
+            return con.execute("SELECT date, shown FROM shown").fetchall()
 
-    def notify(self, now=NOW, session=True):
-        return dr.notify(self.scan(now.date()), now, self.state, str(self.fake), lambda: session)
+    def notify(self, today=TODAY, session=True):
+        return dr.notify(self.scan(today), today, self.state, str(self.fake), lambda: session)
 
     def test_second_run_on_the_same_day_shows_nothing(self):
-        self.memo("memo.md", "Remind: 2026-12-03 09:00 Once\n")
+        self.memo("memo.md", "Remind: 2026-12-03 Once\n")
         self.assertEqual(self.notify(), 0)
-        self.assertEqual(self.notify(NOW + timedelta(minutes=15)), 0)
+        self.assertEqual(self.notify(), 0)
         self.assertEqual(len(self.calls()), 1)
 
     def test_next_day_shows_again(self):
-        self.memo("memo.md", "Remind: 2026-12-03 09:00 Daily\n")
+        self.memo("memo.md", "Remind: 2026-12-03 Daily\n")
         self.notify()
-        self.notify(NOW + timedelta(days=1))
+        self.notify(TODAY + timedelta(days=1))
         self.assertEqual(len(self.calls()), 2)
 
-    def test_postponed_line_shows_at_the_new_time(self):
-        path = self.memo("memo.md", "Remind: 2026-12-03 09:00 Move me\n")
+    def test_backlog_cards_never_trigger_notifications(self):
+        self.card("nodue.md", "title: Undated", "state: next")
+        self.assertEqual(self.notify(), 0)
+        self.assertEqual(self.calls(), [])
+
+    def test_postponed_line_shows_on_the_new_date(self):
+        path = self.memo("memo.md", "Remind: 2026-12-03 Move me\n")
         self.notify()
-        path.write_text("Remind: 2026-12-03 14:00 Move me\n")
-        self.notify(NOW.replace(hour=13))
-        self.notify(NOW.replace(hour=14))
+        path.write_text("Remind: 2026-12-04 Move me\n")
+        self.notify(TODAY)
+        self.assertEqual(len(self.calls()), 1)
+        self.notify(TODAY + timedelta(days=1))
         self.assertEqual(len(self.calls()), 2)
-        self.assertEqual(self.shown(), [("14:00", "2026-12-03")])
+        self.assertEqual(self.shown(), [("2026-12-04", "2026-12-04")])
 
     def test_failed_notify_send_writes_no_state_and_next_run_tries_again(self):
         self.memo("memo.md", "Remind: 2026-12-03 Retry\n")
@@ -221,7 +279,7 @@ class NotifyTest(Fixture):
         (self.state / "torni.db").write_bytes(b"not a database " * 100)
         self.assertEqual(self.notify(), 0)
         self.assertEqual(len(self.calls()), 1)
-        self.assertEqual(self.shown(), [("09:00", "2026-12-03")])
+        self.assertEqual(self.shown(), [("2026-12-03", "2026-12-03")])
 
     def test_seven_items_show_five_and_the_number_of_the_others(self):
         self.memo("memo.md", "".join(f"Remind: 2026-12-03 Item {n}\n" for n in range(7)))
@@ -237,24 +295,38 @@ class NotifyTest(Fixture):
         escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         self.assertEqual(self.calls(), [[
             "-u", "critical", "-a", "torni", "-h", "string:desktop-entry:pet.repo.torni", "--", "Torni: 1 reminder",
-            f"2026-12-03 09:00 {escaped}\n{path}",
+            f"2026-12-03 {escaped}\n{path}",
         ]])
         self.assertFalse((self.root / "pwned").exists())
 
 
 class JsonTest(Fixture):
     def test_list_json_has_what_the_ui_needs(self):
-        memo = self.memo("memo.md", "# T\n- Remind: 2026-12-02 Old\nRemind: 2026-12-03 10:00 Later\nRemind: 2026-02-30 Wrong\n")
-        card = self.actions / "card.md"
-        card.write_text("---\ntitle: Card\nstate: next\ndue: 2026-12-03\n---\n")
-        data = json.loads(json.dumps(dr.to_json(self.scan(), NOW)))
+        memo = self.memo("memo.md", "# T\n- Remind: 2026-12-02 Old\nRemind: 2026-12-04 Later\nRemind: 2026-02-30 Wrong\n")
+        dated_card = self.card("dated.md", "title: Card", "state: next", "due: 2026-12-03")
+        backlog_card = self.card("backlog.md", "title: Undated", "state: waiting")
+        data = json.loads(json.dumps(dr.to_json(self.scan(), TODAY)))
         self.assertEqual(data["items"], [
-            {"group": "Overdue", "date": "2026-12-02", "time": "09:00", "text": "Old",
-             "path": str(memo), "line": 2, "raw": "- Remind: 2026-12-02 Old"},
-            {"group": "Due", "date": "2026-12-03", "time": "09:00", "text": "Card",
-             "path": str(card), "line": None, "raw": None},
-            {"group": "Next", "date": "2026-12-03", "time": "10:00", "text": "Later",
-             "path": str(memo), "line": 3, "raw": "Remind: 2026-12-03 10:00 Later"},
+            {
+                "group": "Next", "date": "2026-12-02", "overdue": True, "due": True,
+                "source": "daybook", "state": None, "text": "Old",
+                "path": str(memo), "line": 2, "raw": "- Remind: 2026-12-02 Old",
+            },
+            {
+                "group": "Next", "date": "2026-12-03", "overdue": False, "due": True,
+                "source": "ziba", "state": "next", "text": "Card",
+                "path": str(dated_card), "line": None, "raw": None,
+            },
+            {
+                "group": "Next", "date": "2026-12-04", "overdue": False, "due": False,
+                "source": "daybook", "state": None, "text": "Later",
+                "path": str(memo), "line": 3, "raw": "Remind: 2026-12-04 Later",
+            },
+            {
+                "group": "Backlog", "date": None, "overdue": False, "due": False,
+                "source": "ziba", "state": "waiting", "text": "Undated",
+                "path": str(backlog_card), "line": None, "raw": None,
+            },
         ])
         self.assertEqual([(e["path"], e["line"]) for e in data["errors"]], [(str(memo), 4)])
         self.assertEqual(data["warnings"], [])
@@ -266,10 +338,10 @@ class EditTest(Fixture):
         dr.done(path, 2, "- Remind: 2026-12-03 Close me")
         self.assertEqual(path.read_bytes(), b"# T\r\n- Reminded: 2026-12-03 Close me\r\nEnd\r\n")
 
-    def test_postpone_changes_the_date_and_keeps_the_time_and_the_text(self):
+    def test_postpone_changes_the_date_and_drops_the_time(self):
         path = self.memo("memo.md", "Remind: 2026-12-03 14:30 Later\n")
         dr.postpone(path, 1, "Remind: 2026-12-03 14:30 Later", "2026-12-07")
-        self.assertEqual(path.read_text(), "Remind: 2026-12-07 14:30 Later\n")
+        self.assertEqual(path.read_text(), "Remind: 2026-12-07 Later\n")
 
     def test_line_that_changed_is_not_edited(self):
         text = "# Title\nRemind: 2026-12-03 Edited by hand\n"
@@ -287,47 +359,50 @@ class EditTest(Fixture):
         self.assertEqual(path.read_text(), text)
 
 
-class OrderTest(Fixture):
-    def test_saved_order_controls_group_order_and_puts_new_items_after(self):
+class LayoutTest(Fixture):
+    def test_saved_layout_controls_now_membership_and_order_across_date_edits(self):
         memo = self.memo("memo.md", (
             "Remind: 2026-12-01 First\n"
             "Remind: 2026-12-02 Second\n"
-            "Remind: 2026-12-02 10:00 Third\n"
-            "Remind: 2026-12-05 Next A\n"
-            "Remind: 2026-12-06 Next B\n"
+            "Remind: 2026-12-05 Third\n"
         ))
         items = self.scan().items
-        # Put Third before First, leave Second unranked, and reverse Next items.
-        keys = [items[2].key(), items[0].key(), items[4].key(), items[3].key()]
-        dr.save_order(self.state, keys)
-        order = dr.read_order(self.state)
-        grouped = dr.groups(items, NOW, order)
-        self.assertEqual([i.text for i in grouped["Overdue"]], ["Third", "First", "Second"])
-        self.assertEqual([i.text for i in grouped["Next"]], ["Next B", "Next A"])
-        data = dr.to_json(self.scan(), NOW, order)
-        self.assertEqual([i["text"] for i in data["items"]], ["Third", "First", "Second", "Next B", "Next A"])
-        self.assertTrue((self.state / "torni.db").exists())
+        entries = [
+            (str(memo), "Third", "Now"),
+            (str(memo), "Second", "Next"),
+            (str(memo), "First", "Next"),
+        ]
+        dr.save_layout(self.state, entries)
+        layout = dr.read_layout(self.state)
+        grouped = dr.groups(items, layout)
+        self.assertEqual([i.text for i in grouped["Now"]], ["Third"])
+        self.assertEqual([i.text for i in grouped["Next"]], ["Second", "First"])
+        # Changing the date of an item in Now keeps it in Now.
+        dr.postpone(memo, 3, "Remind: 2026-12-05 Third", "2026-12-20")
+        grouped_after = dr.groups(self.scan().items, dr.read_layout(self.state))
+        self.assertEqual([(i.text, i.when) for i in grouped_after["Now"]], [("Third", date(2026, 12, 20))])
 
-    def test_read_order_without_db_or_table_returns_empty_and_creates_nothing(self):
-        self.assertEqual(dr.read_order(self.state), {})
+    def test_read_layout_migrates_old_item_order_and_handles_missing_or_damaged_db(self):
+        self.assertEqual(dr.read_layout(self.state), {})
         self.assertFalse(self.state.exists())
-        # An older database that has only the `shown` table still returns empty.
         self.state.mkdir()
         with closing(sqlite3.connect(self.state / "torni.db")) as db:
-            db.execute("CREATE TABLE shown (path TEXT, date TEXT, time TEXT, text TEXT, shown TEXT NOT NULL)")
-        self.assertEqual(dr.read_order(self.state), {})
-
-    def test_read_order_with_damaged_db_returns_empty(self):
-        self.state.mkdir()
+            db.execute("CREATE TABLE item_order (path TEXT, date TEXT, time TEXT, text TEXT, position INTEGER NOT NULL)")
+            db.execute("INSERT INTO item_order VALUES ('/a.md', '2026-12-03', '09:00', 'Task', 2)")
+            db.commit()
+        self.assertEqual(dr.read_layout(self.state), {("/a.md", "Task"): ("", 2)})
         (self.state / "torni.db").write_bytes(b"corrupt " * 100)
-        self.assertEqual(dr.read_order(self.state), {})
+        self.assertEqual(dr.read_layout(self.state), {})
 
-    def test_parse_order_json_validates_entries(self):
-        raw = json.dumps([{"path": "/a.md", "date": "2026-12-03", "time": "09:00", "text": "Task"}])
-        self.assertEqual(dr.parse_order_json(raw), [("/a.md", "2026-12-03", "09:00", "Task")])
-        for bad in ("{}", "[1]", '[{"path": "/a.md"}]', "not json"):
+    def test_parse_layout_json_validates_entries(self):
+        raw = json.dumps([
+            {"path": "/a.md", "text": "Task", "group": "Now"},
+            {"path": "/b.md", "text": "Other"},
+        ])
+        self.assertEqual(dr.parse_layout_json(raw), [("/a.md", "Task", "Now"), ("/b.md", "Other", "")])
+        for bad in ("{}", "[1]", '[{"path": "/a.md"}]', '[{"path": "/a.md", "text": "x", "group": "Bogus"}]', "not json"):
             with self.assertRaises(ValueError):
-                dr.parse_order_json(bad)
+                dr.parse_layout_json(bad)
 
 
 if __name__ == "__main__":

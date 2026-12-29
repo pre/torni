@@ -2,9 +2,13 @@
 """Show reminders from `Remind:` lines in ~/daybook and from open Ziba action cards.
 
 A line `Remind: YYYY-MM-DD [HH:MM] <text>` at the start of a line in a daybook memo is an
-item. Change `Remind:` to `Reminded:` to close it. Change the date to postpone it.
+item. Only the date `YYYY-MM-DD` matters; any clock time on an older line is ignored.
+Change `Remind:` to `Reminded:` to close it. Change the date to postpone it.
+Open Ziba action cards from ~/knowledge-base/wiki/actions/ also appear: cards with a `due:`
+date go to `Next`, and undated cards go to `Backlog`. Dragging an item into `Now` or
+reordering items persists in SQLite.
 `list --json` is the interface for the user interfaces: they show its items and change
-a memo or the display order only with `done`, `postpone` and `reorder`.
+a memo, a card or the display order only with `done`, `postpone`, `set-due` and `reorder`.
 """
 
 import argparse
@@ -19,19 +23,22 @@ import sys
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import date, datetime, time
+from datetime import date, time
 from pathlib import Path
 
 HOME = Path.home()
 DAYBOOK = HOME / "daybook"
-ACTIONS = HOME / "knowledge-base/wiki/actions"
+KB_ROOT = HOME / "knowledge-base"
+ACTIONS = KB_ROOT / "wiki/actions"
 STATE = HOME / ".local/state/torni"
 APP_ID = "pet.repo.torni"
 NOTIFY_SEND = "/usr/bin/notify-send"
 NOTIFY_TIMEOUT = 10
 MAX_SHOWN = 5
-DEFAULT_TIME = time(9, 0)
 OPEN_STATES = {"inbox", "next", "doing", "waiting", "blocked"}
+STATE_RANK = {"doing": 0, "next": 1, "inbox": 2, "waiting": 3, "blocked": 4}
+PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
+GROUPS = ("Now", "Next", "Backlog")
 
 REMIND = re.compile(r"(?:- )?Remind:(.*)")
 REMINDED = re.compile(r"(?:- )?Reminded:")
@@ -40,17 +47,36 @@ ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 
 
-@dataclass(frozen=True, order=True)
+@dataclass(frozen=True)
 class Item:
-    when: datetime
+    when: date | None
     text: str
     path: Path
     # The line in the memo, so that `done` and `postpone` can change it. None for a Ziba card.
-    line: int | None = field(default=None, compare=False)
-    raw: str | None = field(default=None, compare=False)
+    line: int | None = None
+    raw: str | None = None
+    state: str | None = None
+    priority: str | None = None
 
-    def key(self) -> tuple[str, str, str, str]:
-        return str(self.path), f"{self.when:%Y-%m-%d}", f"{self.when:%H:%M}", self.text
+    def sort_key(self) -> tuple:
+        if self.when is not None:
+            return (0, self.when.toordinal(), self.text, str(self.path))
+        return (
+            1,
+            STATE_RANK.get(self.state or "", 99),
+            PRIORITY_RANK.get(self.priority or "normal", 1),
+            self.text,
+            str(self.path),
+        )
+
+    def __lt__(self, other: "Item") -> bool:
+        return self.sort_key() < other.sort_key()
+
+    def layout_key(self) -> tuple[str, str]:
+        return str(self.path), self.text
+
+    def shown_key(self) -> tuple[str, str, str, str]:
+        return str(self.path), f"{self.when:%Y-%m-%d}" if self.when else "", "", self.text
 
 
 @dataclass(frozen=True)
@@ -76,10 +102,12 @@ def parse_date(text: str) -> date:
     return date.fromisoformat(text)
 
 
-def parse_remind(rest: str) -> tuple[datetime, str]:
-    """Return the time and the text after `Remind:`, or raise ValueError."""
+def parse_remind(rest: str) -> tuple[date, str]:
+    """Return the date and the text after `Remind:`, or raise ValueError."""
     day, clock, text = REMIND_REST.fullmatch(rest).groups()
-    when = datetime.combine(parse_date(day), time.fromisoformat(clock.zfill(5)) if clock else DEFAULT_TIME)
+    when = parse_date(day)
+    if clock:
+        time.fromisoformat(clock.zfill(5))
     if not text.strip():
         raise ValueError("no text")
     return when, text.strip()
@@ -125,10 +153,11 @@ def scan_memo(path: Path, text: str, today: date, scan: Scan) -> None:
 
 def front_matter(text: str) -> dict[str, str]:
     lines = text.split("\n")
-    if lines[0] != "---":
+    if lines[0].rstrip("\r") != "---":
         return {}
     fields = {}
     for line in lines[1:]:
+        line = line.rstrip("\r")
         if line == "---":
             break
         key, sep, value = line.partition(":")
@@ -142,14 +171,23 @@ def front_matter(text: str) -> dict[str, str]:
 
 def scan_card(path: Path, text: str, scan: Scan) -> None:
     card = front_matter(text)
-    if card.get("state") not in OPEN_STATES or "due" not in card:
+    state = card.get("state")
+    if state not in OPEN_STATES:
         return
-    try:
-        day = parse_date(card["due"])
-    except ValueError as e:
-        scan.errors.append(Problem(path, None, f"wrong due: {e}"))
-        return
-    scan.items.append(Item(datetime.combine(day, DEFAULT_TIME), card.get("title") or path.stem, path))
+    day: date | None = None
+    if card.get("due"):
+        try:
+            day = parse_date(card["due"])
+        except ValueError as e:
+            scan.errors.append(Problem(path, None, f"wrong due: {e}"))
+            return
+    scan.items.append(Item(
+        day,
+        card.get("title") or path.stem,
+        path,
+        state=state,
+        priority=card.get("priority") or "normal",
+    ))
 
 
 def scan(daybook: Path, actions: Path, today: date) -> Scan:
@@ -167,44 +205,88 @@ def scan(daybook: Path, actions: Path, today: date) -> Scan:
     return result
 
 
-def ordered(items: list[Item], order: dict[tuple[str, str, str, str], int] | None = None) -> list[Item]:
-    if not order:
+def ordered(
+    items: list[Item],
+    layout: dict[tuple[str, str], tuple[str, int]] | None = None,
+) -> list[Item]:
+    if not layout:
         return sorted(items)
-    return sorted(items, key=lambda item: (item.key() not in order, order.get(item.key(), 0), item))
+    return sorted(
+        items,
+        key=lambda item: (item.layout_key() not in layout, layout.get(item.layout_key(), ("", 0))[1], item.sort_key()),
+    )
 
 
-def groups(items: list[Item], now: datetime,
-           order: dict[tuple[str, str, str, str], int] | None = None) -> dict[str, list[Item]]:
-    result = {"Overdue": [], "Due": [], "Next": []}
-    for item in ordered(items, order):
-        if item.when > now:
-            result["Next"].append(item)
+def groups(
+    items: list[Item],
+    layout: dict[tuple[str, str], tuple[str, int]] | None = None,
+) -> dict[str, list[Item]]:
+    result = {name: [] for name in GROUPS}
+    layout = layout or {}
+    for item in items:
+        saved_group, _ = layout.get(item.layout_key(), ("", 0))
+        if saved_group == "Now":
+            bucket = "Now"
+        elif item.when is not None:
+            bucket = "Next"
         else:
-            result["Overdue" if item.when.date() < now.date() else "Due"].append(item)
+            bucket = "Backlog"
+        result[bucket].append(item)
+    for name in GROUPS:
+        result[name] = ordered(result[name], layout)
     return result
 
 
 def show(item: Item) -> str:
-    return f"{item.when:%Y-%m-%d %H:%M} {item.text}"
+    prefix = f"{item.when:%Y-%m-%d}" if item.when else f"[{item.state or 'backlog'}]"
+    return f"{prefix} {item.text}"
 
 
-def list_items(result: Scan, now: datetime, order: dict[tuple[str, str, str, str], int] | None = None) -> None:
-    sections = {title: [f"{show(i)}  {i.path}" for i in items]
-                for title, items in groups(result.items, now, order).items()}
+def list_items(
+    result: Scan,
+    layout: dict[tuple[str, str], tuple[str, int]] | None = None,
+) -> None:
+    sections = {
+        title: [f"{show(i)}  {i.path}" for i in items]
+        for title, items in groups(result.items, layout).items()
+    }
     sections |= {"Errors": result.errors, "Warnings": result.warnings}
     for title, lines in sections.items():
         if lines:
             print(title, *(f"  {line}" for line in lines), sep="\n")
 
 
-def to_json(result: Scan, now: datetime, order: dict[tuple[str, str, str, str], int] | None = None) -> dict:
+def to_json(
+    result: Scan,
+    today: date,
+    layout: dict[tuple[str, str], tuple[str, int]] | None = None,
+) -> dict:
     items = [
-        {"group": group, "date": f"{i.when:%Y-%m-%d}", "time": f"{i.when:%H:%M}", "text": i.text,
-         "path": str(i.path), "line": i.line, "raw": i.raw}
-        for group, members in groups(result.items, now, order).items() for i in members
+        {
+            "group": group,
+            "date": f"{i.when:%Y-%m-%d}" if i.when else None,
+            "overdue": i.when is not None and i.when < today,
+            "due": i.when is not None and i.when <= today,
+            "source": "daybook" if i.line is not None else "ziba",
+            "state": i.state,
+            "text": i.text,
+            "path": str(i.path),
+            "line": i.line,
+            "raw": i.raw,
+        }
+        for group, members in groups(result.items, layout).items()
+        for i in members
     ]
     problems = lambda ps: [{"path": str(p.path), "line": p.line, "message": p.message} for p in ps]
     return {"items": items, "errors": problems(result.errors), "warnings": problems(result.warnings)}
+
+
+def atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    shutil.copymode(path, tmp)
+    os.replace(tmp, path)
 
 
 def edit_line(path: Path, number: int, raw: str, change: Callable[[str], str]) -> None:
@@ -215,11 +297,7 @@ def edit_line(path: Path, number: int, raw: str, change: Callable[[str], str]) -
     if old != raw or not REMIND.match(old):
         raise ValueError(f"{path}:{number} is not the line {raw!r} now. Read the list again.")
     lines[number - 1] = change(old) + lines[number - 1][len(old):]
-    tmp = path.with_name(f".{path.name}.tmp")
-    with open(tmp, "w", encoding="utf-8", newline="") as f:
-        f.write("\n".join(lines))
-    shutil.copymode(path, tmp)
-    os.replace(tmp, path)
+    atomic_write(path, "\n".join(lines))
 
 
 def done(path: Path, number: int, raw: str) -> None:
@@ -229,14 +307,78 @@ def done(path: Path, number: int, raw: str) -> None:
 def postpone(path: Path, number: int, raw: str, day: str) -> None:
     def change(line: str) -> str:
         m = REMIND.match(line)
-        when, text = parse_remind(m[1])
-        return f"{line[:m.start(1)]} {parse_date(day)} {when:%H:%M} {text}"
+        _, text = parse_remind(m[1])
+        return f"{line[:m.start(1)]} {parse_date(day)} {text}"
 
     edit_line(path, number, raw, change)
 
 
+def kb_owner(kb_root: Path) -> str:
+    try:
+        data = json.loads((kb_root / ".kb.json").read_text(encoding="utf-8"))
+        owner = data.get("owner")
+        if isinstance(owner, str) and owner.strip():
+            return owner.strip()
+    except (OSError, ValueError):
+        pass
+    return os.environ.get("USER") or "owner"
+
+
+def done_card(path: Path, kb_root: Path = KB_ROOT) -> None:
+    """Mark a Ziba action card done through Ziba's `kb action set` verb."""
+    resolved_actions = (kb_root / "wiki/actions").resolve()
+    resolved_path = path.resolve()
+    if resolved_path.parent != resolved_actions or not resolved_path.is_file():
+        raise ValueError(f"{path} is not an action card in {resolved_actions}")
+    tools = kb_root / "tools"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(tools), env.get("PYTHONPATH", "")) if p)
+    owner = kb_owner(kb_root)
+    cmd = [
+        sys.executable, "-m", "kb", "--root", str(kb_root),
+        "action", "set", f"/wiki/actions/{resolved_path.name}", "done",
+        "--by", f"human:{owner}",
+    ]
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise ValueError(proc.stderr.strip() or proc.stdout.strip() or "kb action set failed")
+
+
+def set_due(path: Path, day: str) -> None:
+    """Set or clear the `due:` date in a Ziba action card's YAML frontmatter."""
+    iso = f"{parse_date(day):%Y-%m-%d}" if day else ""
+    with open(path, encoding="utf-8", newline="") as f:
+        lines = f.read().split("\n")
+    if not lines or lines[0].rstrip("\r") != "---":
+        raise ValueError(f"{path} has no YAML frontmatter")
+    end = None
+    for idx in range(1, len(lines)):
+        if lines[idx].rstrip("\r") == "---":
+            end = idx
+            break
+    if end is None:
+        raise ValueError(f"{path} has unclosed YAML frontmatter")
+    cr = "\r" if lines[0].endswith("\r") else ""
+    due_idx = next((i for i in range(1, end) if lines[i].startswith("due:")), None)
+    if not iso:
+        if due_idx is None:
+            return
+        del lines[due_idx]
+    elif due_idx is not None:
+        lines[due_idx] = f"due: {iso}{cr}"
+    else:
+        insert_at = end
+        for key in ("origin:", "priority:", "state:"):
+            found = next((i for i in range(1, end) if lines[i].startswith(key)), None)
+            if found is not None:
+                insert_at = found + 1
+                break
+        lines.insert(insert_at, f"due: {iso}{cr}")
+    atomic_write(path, "\n".join(lines))
+
+
 def open_state(state: Path) -> sqlite3.Connection:
-    """Open the notification state. A damaged database moves to torni.db.broken."""
+    """Open the notification and layout state. A damaged database moves to torni.db.broken."""
     state.mkdir(parents=True, exist_ok=True)
     path = state / "torni.db"
     for attempt in range(2):
@@ -244,8 +386,8 @@ def open_state(state: Path) -> sqlite3.Connection:
         try:
             db.execute("CREATE TABLE IF NOT EXISTS shown (path TEXT, date TEXT, time TEXT, text TEXT,"
                        " shown TEXT NOT NULL, PRIMARY KEY (path, date, time, text))")
-            db.execute("CREATE TABLE IF NOT EXISTS item_order (path TEXT, date TEXT, time TEXT, text TEXT,"
-                       " position INTEGER NOT NULL, PRIMARY KEY (path, date, time, text))")
+            db.execute("CREATE TABLE IF NOT EXISTS item_layout (path TEXT, text TEXT, group_name TEXT NOT NULL,"
+                       " position INTEGER NOT NULL, PRIMARY KEY (path, text))")
             return db
         except sqlite3.DatabaseError:
             db.close()
@@ -254,44 +396,55 @@ def open_state(state: Path) -> sqlite3.Connection:
             path.replace(path.with_name("torni.db.broken"))
 
 
-def read_order(state: Path) -> dict[tuple[str, str, str, str], int]:
-    """Read the saved display order from SQLite. Return an empty map if none exists."""
+def read_layout(state: Path) -> dict[tuple[str, str], tuple[str, int]]:
+    """Read the saved group assignments and display order from SQLite."""
     path = state / "torni.db"
     if not path.exists():
         return {}
     try:
         with closing(sqlite3.connect(path, timeout=30)) as db:
-            rows = db.execute("SELECT path, date, time, text, position FROM item_order").fetchall()
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "item_layout" in tables:
+                rows = db.execute("SELECT path, text, group_name, position FROM item_layout").fetchall()
+                if rows:
+                    return {(r[0], r[1]): (r[2], r[3]) for r in rows}
+            if "item_order" in tables:
+                rows = db.execute("SELECT path, text, position FROM item_order").fetchall()
+                return {(r[0], r[1]): ("", r[2]) for r in rows}
+            return {}
     except sqlite3.DatabaseError:
         return {}
-    return {row[:4]: row[4] for row in rows}
 
 
-def save_order(state: Path, keys: list[tuple[str, str, str, str]]) -> None:
-    """Save the display order of items to SQLite."""
+def save_layout(state: Path, entries: list[tuple[str, str, str]]) -> None:
+    """Save the group assignments and display order of items to SQLite."""
     with closing(open_state(state)) as db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute("DELETE FROM item_order")
+        db.execute("DELETE FROM item_layout")
         db.executemany(
-            "INSERT OR REPLACE INTO item_order VALUES (?, ?, ?, ?, ?)",
-            [(*key, position) for position, key in enumerate(keys)],
+            "INSERT OR REPLACE INTO item_layout VALUES (?, ?, ?, ?)",
+            [(path, text, group, position) for position, (path, text, group) in enumerate(entries)],
         )
         db.execute("COMMIT")
 
 
-def parse_order_json(raw: str) -> list[tuple[str, str, str, str]]:
+def parse_layout_json(raw: str) -> list[tuple[str, str, str]]:
     data = json.loads(raw)
     if not isinstance(data, list):
         raise ValueError("expected a JSON list of items")
-    keys = []
+    entries = []
     for entry in data:
         if not isinstance(entry, dict):
             raise ValueError("each entry must be a JSON object")
-        values = tuple(entry.get(k) for k in ("path", "date", "time", "text"))
-        if not all(isinstance(v, str) for v in values):
-            raise ValueError("each entry needs string fields: path, date, time, text")
-        keys.append(values)
-    return keys
+        path = entry.get("path")
+        text = entry.get("text")
+        group = entry.get("group", "")
+        if not isinstance(path, str) or not isinstance(text, str) or not isinstance(group, str):
+            raise ValueError("each entry needs string fields: path, text (and optional group)")
+        if group and group not in GROUPS:
+            raise ValueError(f"unknown group {group!r}")
+        entries.append((path, text, group))
+    return entries
 
 
 def send(notify_send: str, items: list[Item]) -> bool:
@@ -313,25 +466,31 @@ def session_active() -> bool:
     return subprocess.run(["systemctl", "--user", "is-active", "--quiet", "graphical-session.target"]).returncode == 0
 
 
-def notify(result: Scan, now: datetime, state: Path, notify_send: str, session: Callable[[], bool]) -> int:
-    """Show the due items that have not shown today. Return the exit code."""
+def notify(result: Scan, today: date, state: Path, notify_send: str, session: Callable[[], bool]) -> int:
+    """Show the due dated items that have not shown today. Return the exit code."""
     if not session():
         return 0
     with closing(open_state(state)) as db:
         # The write lock stops a second run until this run commits. A close without commit rolls back.
         db.execute("BEGIN IMMEDIATE")
         shown = {row[:4]: row[4] for row in db.execute("SELECT path, date, time, text, shown FROM shown")}
-        order = {row[:4]: row[4] for row in db.execute("SELECT path, date, time, text, position FROM item_order")}
-        today = f"{now:%Y-%m-%d}"
-        due = ordered([i for i in result.items if i.when <= now and shown.get(i.key()) != today], order)
+        layout = {
+            (row[0], row[1]): (row[2], row[3])
+            for row in db.execute("SELECT path, text, group_name, position FROM item_layout")
+        }
+        day_str = f"{today:%Y-%m-%d}"
+        due = ordered(
+            [i for i in result.items if i.when is not None and i.when <= today and shown.get(i.shown_key()) != day_str],
+            layout,
+        )
         if not due:
             return 0
         if not send(notify_send, due):
             return 1
-        current = {i.key() for i in result.items}
+        current = {i.shown_key() for i in result.items if i.when is not None}
         db.executemany("DELETE FROM shown WHERE path = ? AND date = ? AND time = ? AND text = ?",
                        [key for key in shown if key not in current])
-        db.executemany("INSERT OR REPLACE INTO shown VALUES (?, ?, ?, ?, ?)", [(*i.key(), today) for i in due])
+        db.executemany("INSERT OR REPLACE INTO shown VALUES (?, ?, ?, ?, ?)", [(*i.shown_key(), day_str) for i in due])
         db.execute("COMMIT")
     return 0
 
@@ -342,39 +501,52 @@ def main() -> int:
     commands.add_parser("list", help="print the items, the errors and the warnings").add_argument(
         "--json", action="store_true", help="print JSON for a user interface")
     commands.add_parser("notify", help="show one desktop notification for the due items")
-    commands.add_parser("reorder", help="save the display order of items from JSON on stdin")
-    for name, help in (("done", "change Remind: to Reminded:"), ("postpone", "change the date of the line")):
-        command = commands.add_parser(name, help=help)
-        command.add_argument("path", type=Path)
-        command.add_argument("line", type=int)
-        command.add_argument("raw", help="the line as `list --json` gave it")
-        if name == "postpone":
-            command.add_argument("date", help="the new date YYYY-MM-DD")
+    commands.add_parser("reorder", help="save the group assignments and display order from JSON on stdin")
+    done_cmd = commands.add_parser("done", help="close a daybook Remind: line or a Ziba action card")
+    done_cmd.add_argument("path", type=Path)
+    done_cmd.add_argument("line", type=int, nargs="?")
+    done_cmd.add_argument("raw", nargs="?", help="the line as `list --json` gave it")
+    postpone_cmd = commands.add_parser("postpone", help="change the date of a daybook Remind: line")
+    postpone_cmd.add_argument("path", type=Path)
+    postpone_cmd.add_argument("line", type=int)
+    postpone_cmd.add_argument("raw", help="the line as `list --json` gave it")
+    postpone_cmd.add_argument("date", help="the new date YYYY-MM-DD")
+    set_due_cmd = commands.add_parser("set-due", help="set or clear the due date of a Ziba action card")
+    set_due_cmd.add_argument("path", type=Path)
+    set_due_cmd.add_argument("date", nargs="?", default="", help="YYYY-MM-DD, or omit to clear")
     args = parser.parse_args()
 
     try:
         if args.command == "done":
-            done(args.path, args.line, args.raw)
+            if args.line is None and args.raw is None:
+                done_card(args.path)
+            elif args.line is not None and args.raw is not None:
+                done(args.path, args.line, args.raw)
+            else:
+                raise ValueError("done takes either <path> (Ziba card) or <path> <line> <raw> (daybook)")
             return 0
         if args.command == "postpone":
             postpone(args.path, args.line, args.raw, args.date)
             return 0
+        if args.command == "set-due":
+            set_due(args.path, args.date)
+            return 0
         if args.command == "reorder":
-            save_order(STATE, parse_order_json(sys.stdin.read()))
+            save_layout(STATE, parse_layout_json(sys.stdin.read()))
             return 0
     except (OSError, ValueError) as e:
         print(f"torni: {e}", file=sys.stderr)
         return 1
 
-    now = datetime.now()
-    result = scan(DAYBOOK, ACTIONS, now.date())
+    today = date.today()
+    result = scan(DAYBOOK, ACTIONS, today)
     if args.command == "notify":
-        return notify(result, now, STATE, NOTIFY_SEND, session_active)
-    order = read_order(STATE)
+        return notify(result, today, STATE, NOTIFY_SEND, session_active)
+    layout = read_layout(STATE)
     if args.json:
-        json.dump(to_json(result, now, order), sys.stdout, ensure_ascii=False)
+        json.dump(to_json(result, today, layout), sys.stdout, ensure_ascii=False)
     else:
-        list_items(result, now, order)
+        list_items(result, layout)
     return 0
 
 

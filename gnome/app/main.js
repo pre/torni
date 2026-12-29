@@ -1,7 +1,7 @@
-// The torni window: the items of `torni list --json`, with clickable file
-// paths, an item copy button, open, postpone, close and drag handles to
-// reorder items. Each state change goes through torni, so that this window
-// holds no logic of its own.
+// The torni window: the items of `torni list --json`, grouped into Now, Next
+// and Backlog, with clickable date pickers, clickable file paths, item copy,
+// open, done and drag handles to reorder or move items between Now and their
+// home group. Each state change goes through torni.
 //
 //   gjs -m main.js
 import Adw from 'gi://Adw?version=1';
@@ -18,19 +18,21 @@ Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
 
 const HOME = GLib.get_home_dir();
 const COMMAND = GLib.getenv('TORNI_BIN') || GLib.build_filenamev([HOME, '.local', 'bin', 'torni']);
-const GROUPS = ['Overdue', 'Due', 'Next'];
-const POSTPONE = [['Tomorrow', 1], ['In a week', 7]];
+const GROUPS = ['Now', 'Next', 'Backlog'];
+const QUICK_DATES = [['Today', 0], ['Tomorrow', 1], ['+1 week', 7]];
 const DEFAULT_WIDTH = 760;
 const CLAMP_MAX_WIDTH = 700;
 const MAX_HEIGHT = 818;
 const MIN_HEADER_HEIGHT = 47;
 const COPIED_TIP_MS = 1500;
+const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 const app = new Adw.Application({application_id: 'pet.repo.torni'});
 let window = null;
 let toasts = null;
 let groupsState = [];
 let activeDrag = null;
+let activePopover = null;
 let saving = Promise.resolve();
 let loading = false;
 
@@ -47,8 +49,23 @@ async function run(args, stdin = null) {
 
 const tilde = path => path.startsWith(`${HOME}/`) ? `~${path.slice(HOME.length)}` : path;
 const inDays = days => GLib.DateTime.new_now_local().add_days(days).format('%Y-%m-%d');
-const itemKey = item => ({path: item.path, date: item.date, time: item.time, text: item.text});
 const itemText = item => `${item.text}\n${tilde(item.path)}`;
+const homeGroup = item => item.date ? 'Next' : 'Backlog';
+const canDropInto = (item, targetGroupName) =>
+    targetGroupName === 'Now' || targetGroupName === homeGroup(item);
+
+function parseIsoDate(text) {
+    const match = ISO_DATE.exec(text.trim());
+    if (!match)
+        return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const dt = GLib.DateTime.new_local(year, month, day, 0, 0, 0);
+    if (!dt || dt.get_year() !== year || dt.get_month() !== month || dt.get_day_of_month() !== day)
+        return null;
+    return dt;
+}
 
 function toast(text) {
     toasts.add_toast(new Adw.Toast({title: GLib.markup_escape_text(text, -1), timeout: 5}));
@@ -130,11 +147,173 @@ async function change(args, message) {
     await load();
 }
 
+function applyDate(item, dateStr) {
+    if (item.line !== null) {
+        change(['postpone', item.path, String(item.line), item.raw, dateStr], `Date set to ${dateStr}`);
+    } else if (dateStr) {
+        change(['set-due', item.path, dateStr], `Due date set to ${dateStr}`);
+    } else {
+        change(['set-due', item.path], 'Due date cleared');
+    }
+}
+
+function openDatePicker(anchor, item) {
+    if (activePopover) {
+        activePopover.popdown();
+        activePopover = null;
+    }
+
+    const box = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 8,
+        margin_top: 8,
+        margin_bottom: 8,
+        margin_start: 8,
+        margin_end: 8,
+    });
+
+    const entryRow = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 6});
+    const entry = new Gtk.Entry({
+        text: item.date || inDays(0),
+        placeholder_text: 'YYYY-MM-DD',
+        width_chars: 11,
+        hexpand: true,
+        css_classes: ['numeric'],
+    });
+    const setBtn = new Gtk.Button({label: 'Set', css_classes: ['suggested-action']});
+    entryRow.append(entry);
+    entryRow.append(setBtn);
+    box.append(entryRow);
+
+    const quickRow = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 4});
+    box.append(quickRow);
+
+    const calendar = new Gtk.Calendar();
+    const initial = parseIsoDate(item.date || '') || GLib.DateTime.new_now_local();
+    calendar.select_day(initial);
+    box.append(calendar);
+
+    const popover = new Gtk.Popover({
+        has_arrow: true,
+        autohide: true,
+        position: Gtk.PositionType.BOTTOM,
+        child: box,
+    });
+    activePopover = popover;
+
+    let destroyId = 0;
+    const cleanup = () => {
+        if (destroyId) {
+            anchor.disconnect(destroyId);
+            destroyId = 0;
+        }
+        if (popover.get_parent())
+            popover.unparent();
+        if (activePopover === popover)
+            activePopover = null;
+    };
+    const close = () => {
+        if (popover.get_parent())
+            popover.popdown();
+        cleanup();
+    };
+
+    const submitText = () => {
+        const text = entry.get_text().trim();
+        if (!text && item.line === null) {
+            close();
+            applyDate(item, '');
+            return;
+        }
+        const dt = parseIsoDate(text);
+        if (!dt) {
+            entry.add_css_class('error');
+            return;
+        }
+        const formatted = dt.format('%Y-%m-%d');
+        close();
+        applyDate(item, formatted);
+    };
+
+    for (const [label, days] of QUICK_DATES) {
+        const btn = new Gtk.Button({label, css_classes: ['flat'], hexpand: true});
+        btn.connect('clicked', () => {
+            const target = inDays(days);
+            close();
+            applyDate(item, target);
+        });
+        quickRow.append(btn);
+    }
+    if (item.line === null && item.date) {
+        const clearBtn = new Gtk.Button({label: 'Clear', css_classes: ['flat']});
+        clearBtn.connect('clicked', () => {
+            close();
+            applyDate(item, '');
+        });
+        quickRow.append(clearBtn);
+    }
+
+    let syncing = false;
+    let navigating = false;
+    const markNavigating = () => {
+        navigating = true;
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            navigating = false;
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+    for (const sig of ['prev-month', 'next-month', 'prev-year', 'next-year'])
+        calendar.connect(sig, markNavigating);
+
+    calendar.connect('day-selected', () => {
+        if (syncing || navigating)
+            return;
+        const picked = calendar.get_date().format('%Y-%m-%d');
+        close();
+        applyDate(item, picked);
+    });
+
+    entry.connect('changed', () => {
+        entry.remove_css_class('error');
+        const dt = parseIsoDate(entry.get_text());
+        if (!dt)
+            return;
+        syncing = true;
+        calendar.select_day(dt);
+        syncing = false;
+    });
+    entry.connect('activate', submitText);
+    setBtn.connect('clicked', submitText);
+
+    destroyId = anchor.connect('destroy', close);
+    popover.connect('closed', () => {
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            cleanup();
+            return GLib.SOURCE_REMOVE;
+        });
+    });
+
+    popover.set_parent(anchor);
+    popover.popup();
+    entry.grab_focus();
+    entry.select_region(0, -1);
+}
+
 function loadCss() {
     const css = new Gtk.CssProvider();
     css.load_from_string(`
         .item-row { padding: 10px 12px; }
         .drag-handle { padding: 4px 2px; }
+        .date-button {
+            min-height: 0;
+            min-width: 0;
+            padding: 2px 6px;
+            font-weight: normal;
+        }
+        .overdue-date {
+            color: @warning_color;
+            font-weight: 600;
+        }
         .path-button {
             min-height: 0;
             min-width: 0;
@@ -144,10 +323,12 @@ function loadCss() {
             font-weight: normal;
         }
         .path-button:hover label { text-decoration: underline; }
+        .empty-drop-row { padding: 14px 12px; }
         popover.copied-tip > contents { padding: 4px 8px; }
         row.dragging { opacity: 0.4; }
         row.drop-before { box-shadow: inset 0 2px 0 @accent_color; }
         row.drop-after { box-shadow: inset 0 -2px 0 @accent_color; }
+        row.drop-into { box-shadow: inset 0 0 0 2px @accent_color; }
     `);
     Gtk.StyleContext.add_provider_for_display(
         Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -156,40 +337,113 @@ function loadCss() {
 function clearDropClasses(row) {
     row.remove_css_class('drop-before');
     row.remove_css_class('drop-after');
+    row.remove_css_class('drop-into');
 }
 
 function clearAllDropIndicators() {
     for (const group of groupsState) {
+        if (group.emptyRow)
+            clearDropClasses(group.emptyRow);
         for (const entry of group.entries)
             clearDropClasses(entry.row);
     }
 }
 
 function saveOrder() {
-    const payload = JSON.stringify(groupsState.flatMap(g => g.entries.map(e => itemKey(e.item))));
+    const payload = JSON.stringify(
+        groupsState.flatMap(g => g.entries.map(e => ({
+            path: e.item.path,
+            text: e.item.text,
+            group: g.name,
+        }))),
+    );
     saving = saving.then(() => run(['reorder'], payload)).catch(e => toast(e.message));
     return saving;
 }
 
-function makeDragHandle(row, item, group) {
+function syncEmptyRow(group) {
+    if (!group.emptyRow)
+        return;
+    const isEmpty = group.entries.length === 0;
+    const attached = group.emptyRow.get_parent() === group.listBox;
+    if (isEmpty && !attached)
+        group.listBox.append(group.emptyRow);
+    else if (!isEmpty && attached)
+        group.listBox.remove(group.emptyRow);
+}
+
+function moveEntry(entry, toGroup, insertIdx) {
+    const fromGroup = entry.group;
+    const fromIdx = fromGroup.entries.indexOf(entry);
+    if (fromIdx < 0)
+        return false;
+    fromGroup.entries.splice(fromIdx, 1);
+    const clampedIdx = Math.max(0, Math.min(insertIdx, toGroup.entries.length));
+    toGroup.entries.splice(clampedIdx, 0, entry);
+    entry.group = toGroup;
+    if (fromGroup === toGroup && clampedIdx === fromIdx)
+        return true;
+
+    const draggedRow = entry.row;
+    GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        draggedRow.remove_css_class('dragging');
+        if (draggedRow.get_parent() === fromGroup.listBox)
+            fromGroup.listBox.remove(draggedRow);
+        syncEmptyRow(fromGroup);
+        syncEmptyRow(toGroup);
+        toGroup.listBox.insert(draggedRow, clampedIdx);
+        return GLib.SOURCE_REMOVE;
+    });
+    saveOrder();
+    return true;
+}
+
+function makeEmptyDropRow(group, text) {
+    const row = new Gtk.ListBoxRow({activatable: false, selectable: false});
+    row.child = new Gtk.Label({
+        label: text,
+        xalign: 0,
+        css_classes: ['caption', 'dim-label', 'empty-drop-row'],
+    });
+    const dropTarget = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE);
+    const onMotion = () => {
+        if (!activeDrag || !canDropInto(activeDrag.entry.item, group.name))
+            return 0;
+        row.add_css_class('drop-into');
+        return Gdk.DragAction.MOVE;
+    };
+    dropTarget.connect('enter', onMotion);
+    dropTarget.connect('motion', onMotion);
+    dropTarget.connect('leave', () => clearDropClasses(row));
+    dropTarget.connect('drop', () => {
+        clearDropClasses(row);
+        if (!activeDrag || !canDropInto(activeDrag.entry.item, group.name))
+            return false;
+        return moveEntry(activeDrag.entry, group, 0);
+    });
+    row.add_controller(dropTarget);
+    return row;
+}
+
+function makeDragHandle(entry) {
+    const {row, item} = entry;
     const handle = new Gtk.Box({
         valign: Gtk.Align.CENTER,
         css_classes: ['drag-handle'],
         cursor: Gdk.Cursor.new_from_name('grab', null),
     });
     handle.append(new Gtk.Image({icon_name: 'list-drag-handle-symbolic', css_classes: ['dim-label']}));
-    labelled(handle, 'Drag to reorder');
+    labelled(handle, 'Drag to reorder or move');
 
     const dragSource = new Gtk.DragSource({actions: Gdk.DragAction.MOVE});
     dragSource.connect('prepare', (_source, x, y) => {
         const [ok, pt] = handle.compute_point(row, new Graphene.Point({x, y}));
         activeDrag = {
-            group,
-            row,
+            entry,
             hotX: ok ? Math.round(pt.x) : Math.round(x),
             hotY: ok ? Math.round(pt.y) : Math.round(y),
         };
-        return Gdk.ContentProvider.new_for_value(JSON.stringify(itemKey(item)));
+        return Gdk.ContentProvider.new_for_value(JSON.stringify({path: item.path, text: item.text}));
     });
     dragSource.connect('drag-begin', (source) => {
         source.set_icon(Gtk.WidgetPaintable.new(row), activeDrag?.hotX ?? 0, activeDrag?.hotY ?? 0);
@@ -204,10 +458,11 @@ function makeDragHandle(row, item, group) {
 
     const dropTarget = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE);
     const onMotion = (_target, _x, y) => {
-        if (!activeDrag || activeDrag.group !== group)
+        const targetGroup = entry.group;
+        if (!activeDrag || !canDropInto(activeDrag.entry.item, targetGroup.name))
             return 0;
         clearDropClasses(row);
-        if (activeDrag.row === row)
+        if (activeDrag.entry === entry)
             return Gdk.DragAction.MOVE;
         row.add_css_class(y < row.get_height() / 2 ? 'drop-before' : 'drop-after');
         return Gdk.DragAction.MOVE;
@@ -217,31 +472,20 @@ function makeDragHandle(row, item, group) {
     dropTarget.connect('leave', () => clearDropClasses(row));
     dropTarget.connect('drop', (_target, _value, _x, y) => {
         clearDropClasses(row);
-        if (!activeDrag || activeDrag.group !== group)
+        const targetGroup = entry.group;
+        if (!activeDrag || !canDropInto(activeDrag.entry.item, targetGroup.name))
             return false;
-        const draggedRow = activeDrag.row;
-        if (draggedRow === row)
+        if (activeDrag.entry === entry)
             return true;
         const before = y < row.get_height() / 2;
-        const fromIdx = group.entries.findIndex(e => e.row === draggedRow);
-        if (fromIdx < 0)
-            return false;
-        const [entry] = group.entries.splice(fromIdx, 1);
-        const targetIdx = group.entries.findIndex(e => e.row === row);
+        const dragged = activeDrag.entry;
+        const sameGroup = dragged.group === targetGroup;
+        const fromIdx = targetGroup.entries.indexOf(dragged);
+        let targetIdx = targetGroup.entries.indexOf(entry);
+        if (sameGroup && fromIdx >= 0 && fromIdx < targetIdx)
+            targetIdx -= 1;
         const insertIdx = before ? targetIdx : targetIdx + 1;
-        group.entries.splice(insertIdx, 0, entry);
-        if (insertIdx === fromIdx)
-            return true;
-        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            draggedRow.remove_css_class('dragging');
-            if (draggedRow.get_parent() === group.listBox) {
-                group.listBox.remove(draggedRow);
-                group.listBox.insert(draggedRow, insertIdx);
-            }
-            return GLib.SOURCE_REMOVE;
-        });
-        saveOrder();
-        return true;
+        return moveEntry(dragged, targetGroup, insertIdx);
     });
     row.add_controller(dropTarget);
     return handle;
@@ -249,6 +493,7 @@ function makeDragHandle(row, item, group) {
 
 function itemRow(item, group, dateGroup) {
     const row = new Gtk.ListBoxRow({activatable: false, selectable: false});
+    const entry = {item, row, group};
     const layout = new Gtk.Box({
         orientation: Gtk.Orientation.HORIZONTAL,
         spacing: 12,
@@ -256,25 +501,25 @@ function itemRow(item, group, dateGroup) {
     });
     row.child = layout;
 
-    layout.append(makeDragHandle(row, item, group));
+    layout.append(makeDragHandle(entry));
 
-    const dateBox = new Gtk.Box({
-        orientation: Gtk.Orientation.VERTICAL,
+    const dateLabelClasses = item.date
+        ? (item.overdue ? ['numeric', 'overdue-date'] : ['numeric', 'dim-label'])
+        : ['caption', 'dim-label'];
+    const dateButton = new Gtk.Button({
         valign: Gtk.Align.CENTER,
-        spacing: 2,
+        css_classes: ['flat', 'date-button'],
+        cursor: Gdk.Cursor.new_from_name('pointer', null),
+        child: new Gtk.Label({
+            label: item.date || item.state || 'backlog',
+            xalign: 0,
+            css_classes: dateLabelClasses,
+        }),
     });
-    dateBox.append(new Gtk.Label({
-        label: item.date,
-        xalign: 0,
-        css_classes: ['numeric', 'dim-label'],
-    }));
-    dateBox.append(new Gtk.Label({
-        label: item.time,
-        xalign: 0,
-        css_classes: ['caption', 'numeric', 'dim-label'],
-    }));
-    dateGroup.add_widget(dateBox);
-    layout.append(dateBox);
+    labelled(dateButton, item.date ? 'Change date' : 'Set due date');
+    dateButton.connect('clicked', () => openDatePicker(dateButton, item));
+    dateGroup.add_widget(dateButton);
+    layout.append(dateButton);
 
     const body = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
@@ -311,27 +556,16 @@ function itemRow(item, group, dateGroup) {
     actions.append(copyBtn);
     actions.append(iconButton('external-link-symbolic', 'Open the memo', () => openFile(item.path)));
 
-    // A Ziba card has no line: change it in the knowledge base.
     if (item.line !== null) {
         const line = [item.path, String(item.line), item.raw];
-        const choices = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL});
-        const popover = new Gtk.Popover({child: choices});
-        for (const [label, days] of POSTPONE) {
-            const button = new Gtk.Button({label, css_classes: ['flat']});
-            button.connect('clicked', () => {
-                popover.popdown();
-                change(['postpone', ...line, inDays(days)], `Postponed to ${inDays(days)}`);
-            });
-            choices.append(button);
-        }
-        actions.append(labelled(new Gtk.MenuButton({
-            icon_name: 'alarm-symbolic', popover, valign: Gtk.Align.CENTER, css_classes: ['flat'],
-        }), 'Postpone'));
         actions.append(iconButton('object-select-symbolic', 'Done: change Remind: to Reminded:',
             () => change(['done', ...line], 'Done')));
+    } else {
+        actions.append(iconButton('object-select-symbolic', 'Done: mark Ziba action done',
+            () => change(['done', item.path], 'Done')));
     }
     layout.append(actions);
-    return row;
+    return entry;
 }
 
 function problemRow(problem) {
@@ -355,7 +589,7 @@ function section(title, rows) {
 }
 
 async function load() {
-    if (loading || activeDrag)
+    if (loading || activeDrag || activePopover)
         return;
     loading = true;
     try {
@@ -389,17 +623,30 @@ async function load() {
             margin_start: 12,
             margin_end: 12,
         });
+
+        const hasDated = data.items.some(item => Boolean(item.date));
+        const hasUndated = data.items.some(item => !item.date);
+        const placeholders = {
+            Now: 'Drag items here to focus on them now',
+            Next: 'Drag dated items here to move them back from Now',
+            Backlog: 'Drag undated items here to move them back from Now',
+        };
+
         for (const name of GROUPS) {
             const items = data.items.filter(item => item.group === name);
-            if (!items.length)
+            const showEmpty = name === 'Now'
+                || (name === 'Next' && hasDated)
+                || (name === 'Backlog' && hasUndated);
+            if (!items.length && !showEmpty)
                 continue;
-            const group = {name, listBox: null, entries: []};
+            const group = {name, listBox: null, entries: [], emptyRow: null};
             const rows = items.map(item => {
-                const row = itemRow(item, group, dateGroup);
-                group.entries.push({item, row});
-                return row;
+                const entry = itemRow(item, group, dateGroup);
+                group.entries.push(entry);
+                return entry.row;
             });
-            const sec = section(name, rows);
+            group.emptyRow = makeEmptyDropRow(group, placeholders[name]);
+            const sec = section(name, rows.length ? rows : [group.emptyRow]);
             group.listBox = sec.listBox;
             groupsState.push(group);
             content.append(sec.box);
@@ -438,7 +685,7 @@ app.connect('activate', async () => {
         window.content = view;
         // The memos change outside this window: read them again each time it comes to the front.
         window.connect('notify::is-active', () => {
-            if (window.is_active && !activeDrag)
+            if (window.is_active && !activeDrag && !activePopover)
                 load();
         });
     }

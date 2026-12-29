@@ -56,7 +56,7 @@ class TorniButton extends PanelMenu.Button {
             if (!proc.get_successful())
                 throw new Error(stderr.trim());
             const data = JSON.parse(stdout);
-            const due = data.items.filter(item => item.group !== 'Next').length;
+            const due = data.items.filter(item => item.due).length;
             this._show(`${due || ''}${data.errors.length ? '!' : ''}`);
         } catch (e) {
             if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))

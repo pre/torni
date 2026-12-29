@@ -48,7 +48,7 @@ sleep 1
 /usr/bin/cat > "$sandbox/home/.local/bin/torni" << EOF
 #!/bin/sh
 echo "\$*" >> "$sandbox/calls"
-echo '{"items": [{"group": "Due", "date": "2026-12-03", "time": "09:00", "text": "a", "path": "/m.md", "line": 1, "raw": "Remind: 2026-12-03 a"}, {"group": "Next", "date": "2026-12-04", "time": "09:00", "text": "b", "path": "/m.md", "line": 2, "raw": "Remind: 2026-12-04 b"}], "errors": [{"path": "/m.md", "line": 3, "message": "no text"}], "warnings": []}'
+echo '{"items": [{"group": "Next", "date": "2026-12-03", "overdue": false, "due": true, "source": "daybook", "state": null, "text": "a", "path": "/m.md", "line": 1, "raw": "Remind: 2026-12-03 a"}, {"group": "Next", "date": "2026-12-04", "overdue": false, "due": false, "source": "daybook", "state": null, "text": "b", "path": "/m.md", "line": 2, "raw": "Remind: 2026-12-04 b"}, {"group": "Backlog", "date": null, "overdue": false, "due": false, "source": "ziba", "state": "next", "text": "c", "path": "/c.md", "line": null, "raw": null}], "errors": [{"path": "/m.md", "line": 3, "message": "no text"}], "warnings": []}'
 EOF
 chmod +x "$sandbox/home/.local/bin/torni"
 /usr/bin/cat > "$sandbox/config/glib-2.0/settings/keyfile" << EOF
